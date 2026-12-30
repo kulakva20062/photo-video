@@ -191,7 +191,11 @@ class WallpaperAnimator:
         )
 
         # Stage 2: Load GGUF diffusion pipeline and generate video frames.
-        pipe, _resolved_device = self._ensure_pipeline_loaded()
+        pipe, resolved_device = self._ensure_pipeline_loaded()
+
+        if resolved_device == "cuda":
+            prompt_embeds = prompt_embeds.to(device="cuda")
+            negative_prompt_embeds = negative_prompt_embeds.to(device="cuda")
 
         import torch
 

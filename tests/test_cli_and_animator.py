@@ -122,6 +122,42 @@ class TestAnimatorMocked(unittest.TestCase):
         with self.assertRaises(ValueError):
             animator.animate_frames(Image.new("RGB", (64, 64)), "ветер", loop_mode="native")
 
+    def test_cuda_moves_prompt_embeds_to_cuda_before_pipeline_call(self) -> None:
+        class _FakeEmbed:
+            def __init__(self, name: str, device: str = "cpu") -> None:
+                self.name = name
+                self.device = device
+
+            def to(self, *, device: str) -> _FakeEmbed:
+                return _FakeEmbed(self.name, device=device)
+
+        fake_pipe = _FakePipe()
+        pos_cpu = _FakeEmbed("pos", "cpu")
+        neg_cpu = _FakeEmbed("neg", "cpu")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            photo = root / "scene.png"
+            Image.new("RGB", (128, 128), (10, 20, 30)).save(photo)
+
+            with (
+                mock.patch("photo_video.animator.ensure_model", return_value=root / "bundle"),
+                mock.patch(
+                    "photo_video.animator.encode_prompts_isolated",
+                    return_value=(pos_cpu, neg_cpu),
+                ),
+                mock.patch(
+                    "photo_video.animator.load_video_pipeline",
+                    return_value=(fake_pipe, "cuda"),
+                ),
+            ):
+                animator = WallpaperAnimator(model_name="wan22-i2v-a14b", offline=True, progress=False)
+                animator.animate_frames(photo, "ветер", width=64, num_frames=17, num_inference_steps=2)
+
+        call = fake_pipe.calls[0]
+        self.assertEqual(call["prompt_embeds"].device, "cuda")  # type: ignore[union-attr]
+        self.assertEqual(call["negative_prompt_embeds"].device, "cuda")  # type: ignore[union-attr]
+
 
 class TestCLI(unittest.TestCase):
     def test_list_models(self) -> None:

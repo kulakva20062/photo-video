@@ -40,7 +40,21 @@ from .model import (
     resolve_device,
     run_denoising_stage_isolated,
 )
-from .prompt import prepare_prompts
+from .prompt import (
+    DEFAULT_PROMPT_MODE,
+    SUPPORTED_PROMPT_MODES,
+    clean_prompt,
+    clean_system_prompt,
+    prepare_negative_prompt,
+    prepare_prompts,
+)
+from .rewriter import (
+    DEFAULT_REWRITER_NAME,
+    RewriterSpec,
+    ensure_rewriter,
+    get_rewriter_spec,
+    rewrite_prompt_isolated,
+)
 from .upscaler import ensure_upscaler, upscale_frames_realesrgan
 
 
@@ -51,6 +65,9 @@ class WallpaperAnimator:
         self,
         *,
         model_name: str = DEFAULT_MODEL_NAME,
+        rewriter_name: str = DEFAULT_REWRITER_NAME,
+        prompt_mode: str = DEFAULT_PROMPT_MODE,
+        system_prompt: str | None = None,
         model_dir: Path | str | None = None,
         device: str = "auto",
         offline: bool = False,
@@ -61,6 +78,19 @@ class WallpaperAnimator:
     ) -> None:
         self.spec: ModelSpec = get_model_spec(model_name)
         self.model_name = self.spec.name
+        self.rewriter_spec: RewriterSpec = get_rewriter_spec(rewriter_name)
+        self.rewriter_name = self.rewriter_spec.name
+        if prompt_mode not in SUPPORTED_PROMPT_MODES:
+            raise ValueError(
+                f"Неподдерживаемый режим промпта {prompt_mode!r}. "
+                f"Доступны: {', '.join(SUPPORTED_PROMPT_MODES)}"
+            )
+        self.prompt_mode = prompt_mode
+        self.system_prompt = clean_system_prompt(system_prompt) if system_prompt is not None else None
+        if self.prompt_mode == "raw" and self.system_prompt is not None:
+            raise ValueError(
+                "Параметр system_prompt несовместим с prompt_mode='raw'."
+            )
         self.model_dir = Path(model_dir) if model_dir is not None else None
         self.device = device
         self.offline = offline
@@ -71,7 +101,9 @@ class WallpaperAnimator:
 
         self._bundle_dir: Path | None = None
         self._upscaler_path: Path | None = None
+        self._rewriter_dir: Path | None = None
         self._resolved_device: str | None = None
+        self._last_resolved_prompt: str | None = None
 
     @property
     def bundle_dir(self) -> Path | None:
@@ -82,8 +114,16 @@ class WallpaperAnimator:
         return self._upscaler_path
 
     @property
+    def rewriter_dir(self) -> Path | None:
+        return self._rewriter_dir
+
+    @property
     def resolved_device(self) -> str | None:
         return self._resolved_device
+
+    @property
+    def last_resolved_prompt(self) -> str | None:
+        return self._last_resolved_prompt
 
     def _log_stage(self, message: str) -> None:
         if self.progress:
@@ -91,8 +131,8 @@ class WallpaperAnimator:
             stream.write(message + "\n")
             stream.flush()
 
-    def ensure_downloaded(self) -> Path:
-        """Ensure the selected model bundle and Real-ESRGAN upscaler exist locally."""
+    def ensure_downloaded(self, *, include_rewriter: bool | None = None) -> Path:
+        """Ensure the selected model bundle, Real-ESRGAN upscaler, and (if needed) VLM rewriter exist locally."""
         if self._bundle_dir is None:
             self._bundle_dir = ensure_model(
                 model_name=self.model_name,
@@ -117,6 +157,17 @@ class WallpaperAnimator:
                 progress_stream=self.progress_stream,
                 url_override=upscaler_url,
             )
+        want_rewriter = (self.prompt_mode == "vlm") if include_rewriter is None else include_rewriter
+        if want_rewriter and self._rewriter_dir is None:
+            self._rewriter_dir = ensure_rewriter(
+                rewriter_name=self.rewriter_name,
+                model_dir=self.model_dir,
+                offline=self.offline,
+                force_download=self.force_download,
+                progress=self.progress,
+                progress_stream=self.progress_stream,
+                url_base_override=self.url_base_override,
+            )
         return self._bundle_dir
 
     def _resolve_loop_mode(self, loop_mode: str) -> str:
@@ -130,17 +181,36 @@ class WallpaperAnimator:
         if loop_mode == "native" and not self.spec.supports_native_loop:
             raise ValueError(
                 f"Модель '{self.spec.name}' не поддерживает нативный цикл (--loop native). "
-                "Используйте --loop crossfade, --loop pingpong или выберите --model wan21-flf2v-14b."
+                "Используйте --loop crossfade, --loop pingpong или выберите --model wan22-i2v-a14b / wan21-flf2v-14b."
             )
         return loop_mode
+
+    def _resolve_prompt_mode(self, prompt_mode: str | None, enhance_prompt: bool) -> str:
+        if prompt_mode is not None:
+            if prompt_mode not in SUPPORTED_PROMPT_MODES:
+                raise ValueError(
+                    f"Неподдерживаемый режим промпта {prompt_mode!r}. "
+                    f"Доступны: {', '.join(SUPPORTED_PROMPT_MODES)}"
+                )
+            if prompt_mode != "raw" and not enhance_prompt:
+                raise ValueError(
+                    f"Параметр enhance_prompt=False несовместим с prompt_mode={prompt_mode!r}."
+                )
+            return prompt_mode
+        if not enhance_prompt:
+            return "raw"
+        return self.prompt_mode
 
     def animate_frames(
         self,
         image: Image.Image | Path | str,
-        prompt: str,
+        prompt: str | None = None,
         *,
         negative_prompt: str | None = None,
         enhance_prompt: bool = True,
+        prompt_mode: str | None = None,
+        system_prompt: str | None = None,
+        auto_prompt: bool = False,
         width: int | None = None,
         height: int | None = None,
         max_area: int | None = None,
@@ -157,11 +227,31 @@ class WallpaperAnimator:
         CUDA cache/IPC, and Linux glibc heap via malloc_trim) is thoroughly cleared between stages.
         """
         resolved_loop = self._resolve_loop_mode(loop_mode)
-        pos_prompt, neg_prompt = prepare_prompts(
-            prompt,
-            negative_prompt=negative_prompt,
-            enhance=enhance_prompt,
+        resolved_prompt_mode = self._resolve_prompt_mode(prompt_mode, enhance_prompt)
+        if resolved_prompt_mode == "raw" and system_prompt is not None:
+            raise ValueError(
+                "Параметр system_prompt несовместим с prompt_mode='raw'."
+            )
+        effective_system_prompt = (
+            clean_system_prompt(system_prompt) if system_prompt is not None else self.system_prompt
         )
+
+        cleaned_user_prompt: str | None = None
+        if auto_prompt:
+            if resolved_prompt_mode != "vlm":
+                raise ValueError(
+                    "Режим --auto-prompt требует VLM-переписчик (--prompt-mode vlm)."
+                )
+            if prompt is not None and prompt.strip():
+                raise ValueError(
+                    "Нельзя одновременно указывать текстовый промпт и флаг --auto-prompt."
+                )
+        else:
+            if prompt is None:
+                raise ValueError(
+                    "Промпт пуст. Укажите описание желаемой анимации или используйте --auto-prompt."
+                )
+            cleaned_user_prompt = clean_prompt(prompt)
 
         pil_image = image.convert("RGB") if isinstance(image, Image.Image) else load_photo(image)
 
@@ -187,9 +277,40 @@ class WallpaperAnimator:
         if cfg < 1.0:
             raise ValueError(f"guidance_scale должен быть >= 1.0, получено {cfg}")
 
-        bundle = self.ensure_downloaded()
+        use_vlm = resolved_prompt_mode == "vlm"
+        bundle = self.ensure_downloaded(include_rewriter=use_vlm)
         self._resolved_device = resolve_device(self.device)
         release_memory()
+
+        # Stage 0 (default): Isolated VLM prompt rewriting using wallpaper system prompt + image -> freed immediately.
+        if use_vlm:
+            assert self._rewriter_dir is not None
+            self._log_stage(
+                f"Этап 0: Подготовка промпта обоев ({self.rewriter_spec.name}, системный промпт)..."
+            )
+            pos_prompt = rewrite_prompt_isolated(
+                self._rewriter_dir,
+                pil_image,
+                cleaned_user_prompt,
+                system_prompt=effective_system_prompt,
+                loop_mode=resolved_loop,
+                auto_mode=auto_prompt,
+                device=self._resolved_device,
+                seed=seed,
+            )
+            neg_prompt = prepare_negative_prompt(negative_prompt)
+            self._log_stage(f"Промпт (VLM): {pos_prompt}")
+        else:
+            assert cleaned_user_prompt is not None
+            pos_prompt, neg_prompt = prepare_prompts(
+                cleaned_user_prompt,
+                negative_prompt=negative_prompt,
+                enhance=(resolved_prompt_mode == "template"),
+                system_prompt=effective_system_prompt,
+                loop_mode=resolved_loop,
+            )
+
+        self._last_resolved_prompt = pos_prompt
 
         import torch
 
@@ -198,8 +319,9 @@ class WallpaperAnimator:
             generator = torch.Generator(device="cpu").manual_seed(seed)
 
         # Stage 1: Isolated text encoding (UMT5-XXL, 11.38 GB) -> freed immediately after.
+        loop_note = ", нативный цикл first=last" if resolved_loop == "native" else ""
         self._log_stage(
-            f"Этап 1: Кодирование промпта (UMT5-XXL, {target_w}x{target_h}, {resolved_frames} кадров)..."
+            f"Этап 1: Кодирование промпта (UMT5-XXL, {target_w}x{target_h}, {resolved_frames} кадров{loop_note})..."
         )
         prompt_embeds, negative_prompt_embeds = encode_prompts_isolated(
             bundle,
@@ -211,7 +333,11 @@ class WallpaperAnimator:
         # Stage 2 (optional): Isolated CLIP image encoding (Wan 2.1 FLF2V, 1.26 GB) -> freed immediately.
         image_embeds: Any = None
         if self.spec.has_image_encoder:
-            self._log_stage("Этап 2: Кодирование исходного кадра (CLIP-ViT-H)...")
+            self._log_stage(
+                "Этап 2: Кодирование первого и последнего кадра (CLIP-ViT-H, first=last)..."
+                if last_image is not None
+                else "Этап 2: Кодирование исходного кадра (CLIP-ViT-H)..."
+            )
             image_embeds = encode_image_isolated(
                 bundle,
                 prepared_image,
@@ -220,7 +346,11 @@ class WallpaperAnimator:
             )
 
         # Stage 3: Isolated VAE encode (AutoencoderKLWan) -> freed immediately before diffusion.
-        self._log_stage("Этап 3: Подготовка латентов изображения (VAE encode)...")
+        self._log_stage(
+            "Этап 3: Подготовка латентов изображения (VAE encode, first=last)..."
+            if last_image is not None
+            else "Этап 3: Подготовка латентов изображения (VAE encode)..."
+        )
         encoded = encode_latents_isolated(
             bundle,
             self.spec,
@@ -416,10 +546,13 @@ class WallpaperAnimator:
     def animate_to_mp4_bytes(
         self,
         image: Image.Image | Path | str,
-        prompt: str,
+        prompt: str | None = None,
         *,
         negative_prompt: str | None = None,
         enhance_prompt: bool = True,
+        prompt_mode: str | None = None,
+        system_prompt: str | None = None,
+        auto_prompt: bool = False,
         width: int | None = None,
         height: int | None = None,
         max_area: int | None = None,
@@ -446,11 +579,15 @@ class WallpaperAnimator:
         if fps is not None and fps <= 0:
             raise ValueError(f"fps должен быть положительным, получено {fps}")
 
+        resolved_loop = self._resolve_loop_mode(loop_mode)
         frames, source_fps = self.animate_frames(
             image,
             prompt,
             negative_prompt=negative_prompt,
             enhance_prompt=enhance_prompt,
+            prompt_mode=prompt_mode,
+            system_prompt=system_prompt,
+            auto_prompt=auto_prompt,
             width=width,
             height=height,
             max_area=max_area,
@@ -458,7 +595,7 @@ class WallpaperAnimator:
             num_inference_steps=num_inference_steps,
             guidance_scale=guidance_scale,
             seed=seed,
-            loop_mode=loop_mode,
+            loop_mode=resolved_loop,
             crossfade_frames=crossfade_frames,
         )
         scaled = resize_frames(frames, max_width=video_max_width, max_height=video_max_height)
@@ -469,6 +606,7 @@ class WallpaperAnimator:
                 source_fps=source_fps,
                 output_fps=fps,
                 interpolate=interpolate,
+                seamless_loop=(resolved_loop != "none"),
                 codec=codec,
                 crf=crf,
             )
@@ -479,7 +617,7 @@ class WallpaperAnimator:
     def animate_to_file(
         self,
         image: Image.Image | Path | str,
-        prompt: str,
+        prompt: str | None,
         output_path: Path | str,
         **kwargs: Any,
     ) -> Path:
@@ -494,7 +632,7 @@ class WallpaperAnimator:
     def animate_to_stdout(
         self,
         image: Image.Image | Path | str,
-        prompt: str,
+        prompt: str | None,
         *,
         stdout_stream: BinaryIO | None = None,
         **kwargs: Any,

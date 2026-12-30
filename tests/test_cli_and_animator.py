@@ -62,6 +62,10 @@ class TestAnimatorMocked(unittest.TestCase):
         events: list[str] = []
         denoise_calls: list[dict[str, object]] = []
 
+        def _fake_rewrite(*args: object, **kwargs: object) -> str:
+            events.append("rewriter")
+            return "Fixed static camera. Soft clouds drift gently across the sky."
+
         def _fake_encode_prompts(*args: object, **kwargs: object) -> tuple[str, str]:
             events.append("text_encoder")
             return ("pos_emb", "neg_emb")
@@ -94,10 +98,12 @@ class TestAnimatorMocked(unittest.TestCase):
             with (
                 mock.patch("photo_video.animator.ensure_model", return_value=root / "bundle"),
                 mock.patch("photo_video.animator.ensure_upscaler", return_value=root / "upscaler.pth"),
+                mock.patch("photo_video.animator.ensure_rewriter", return_value=root / "rewriter"),
                 mock.patch("photo_video.animator.resolve_device", return_value="cpu"),
                 mock.patch("photo_video.animator.release_memory") as rel_mock,
-                mock.patch("photo_video.animator.encode_prompts_isolated", side_effect=_fake_encode_prompts),
-                mock.patch("photo_video.animator.encode_latents_isolated", side_effect=_fake_encode_latents),
+                mock.patch("photo_video.animator.rewrite_prompt_isolated", side_effect=_fake_rewrite) as rewrite_mock,
+                mock.patch("photo_video.animator.encode_prompts_isolated", side_effect=_fake_encode_prompts) as encode_mock,
+                mock.patch("photo_video.animator.encode_latents_isolated", side_effect=_fake_encode_latents) as vae_enc_mock,
                 mock.patch("photo_video.animator.load_scheduler", return_value=_FakeScheduler([999.0, 920.0, 850.0, 300.0])),
                 mock.patch("photo_video.animator.run_denoising_stage_isolated", side_effect=_fake_denoise),
                 mock.patch("photo_video.animator.decode_latents_isolated", side_effect=_fake_decode),
@@ -118,10 +124,11 @@ class TestAnimatorMocked(unittest.TestCase):
             self.assertEqual(saved, out_mp4)
             data = out_mp4.read_bytes()
             self.assertEqual(data[4:8], b"ftyp")
-            # Strict sequential 1-model-at-a-time execution order
+            # Strict sequential 1-model-at-a-time execution order (Stage 0 VLM -> Stage 1..6)
             self.assertEqual(
                 events,
                 [
+                    "rewriter",
                     "text_encoder",
                     "vae_encode",
                     "denoise:transformer",
@@ -129,6 +136,22 @@ class TestAnimatorMocked(unittest.TestCase):
                     "vae_decode",
                     "upscaler",
                 ],
+            )
+            rewrite_mock.assert_called_once()
+            # Option 1 default: Wan 2.2 I2V-A14B uses native first=last loop by default!
+            self.assertEqual(rewrite_mock.call_args.kwargs["loop_mode"], "native")
+            self.assertIsNotNone(vae_enc_mock.call_args.kwargs["last_image"])
+            self.assertEqual(
+                vae_enc_mock.call_args.kwargs["last_image"].size,
+                vae_enc_mock.call_args.args[2].size,
+            )
+            self.assertEqual(
+                encode_mock.call_args.args[1],
+                "Fixed static camera. Soft clouds drift gently across the sky.",
+            )
+            self.assertEqual(
+                animator.last_resolved_prompt,
+                "Fixed static camera. Soft clouds drift gently across the sky.",
             )
             self.assertGreaterEqual(rel_mock.call_count, 3)
             self.assertEqual(len(denoise_calls), 2)
@@ -141,8 +164,33 @@ class TestAnimatorMocked(unittest.TestCase):
             self.assertEqual(denoise_calls[1]["guidance_scale"], 3.5)
             self.assertEqual(denoise_calls[1]["step_offset"], 2)
             upscale_mock.assert_called_once()
+            # Native loop drops 1 duplicate closing frame before upscaling: 17 -> 16
+            self.assertEqual(len(upscale_mock.call_args.args[0]), 16)
             self.assertEqual(upscale_mock.call_args.kwargs["target_width"], 640)
             self.assertEqual(upscale_mock.call_args.kwargs["target_height"], 360)
+
+            # Verify encoded MP4 has exact cyclic period: 16 frames @ 16fps -> 60 frames @ 60fps
+            if shutil.which("ffprobe") is not None:
+                import json
+                import subprocess
+
+                probe = subprocess.check_output(
+                    [
+                        "ffprobe",
+                        "-v",
+                        "error",
+                        "-select_streams",
+                        "v:0",
+                        "-show_entries",
+                        "stream=nb_frames,r_frame_rate",
+                        "-of",
+                        "json",
+                        str(out_mp4),
+                    ]
+                )
+                stream_info = json.loads(probe)["streams"][0]
+                self.assertEqual(stream_info["r_frame_rate"], "60/1")
+                self.assertEqual(int(stream_info["nb_frames"]), 60)
 
     def test_flf2v_native_loop_isolates_clip_and_passes_last_image(self) -> None:
         events: list[str] = []
@@ -154,8 +202,13 @@ class TestAnimatorMocked(unittest.TestCase):
             with (
                 mock.patch("photo_video.animator.ensure_model", return_value=root / "bundle"),
                 mock.patch("photo_video.animator.ensure_upscaler", return_value=root / "upscaler.pth"),
+                mock.patch("photo_video.animator.ensure_rewriter", return_value=root / "rewriter"),
                 mock.patch("photo_video.animator.resolve_device", return_value="cpu"),
                 mock.patch("photo_video.animator.release_memory"),
+                mock.patch(
+                    "photo_video.animator.rewrite_prompt_isolated",
+                    side_effect=lambda *a, **kw: (events.append("rewriter"), "Fixed static camera. Lanterns flicker.")[1],
+                ) as rewrite_mock,
                 mock.patch(
                     "photo_video.animator.encode_prompts_isolated",
                     side_effect=lambda *a, **kw: (events.append("text"), ("pos", "neg"))[1],
@@ -198,7 +251,8 @@ class TestAnimatorMocked(unittest.TestCase):
                 )
 
             self.assertEqual(native_fps, 16)
-            self.assertEqual(events, ["text", "clip", "vae_enc", "denoise", "vae_dec"])
+            self.assertEqual(events, ["rewriter", "text", "clip", "vae_enc", "denoise", "vae_dec"])
+            self.assertEqual(rewrite_mock.call_args.kwargs["loop_mode"], "native")
             self.assertIsNotNone(clip_mock.call_args.kwargs["last_image"])
             self.assertIsNotNone(vae_enc_mock.call_args.kwargs["last_image"])
             self.assertEqual(denoise_mock.call_args.kwargs["image_embeds"], "img_emb")
@@ -210,6 +264,56 @@ class TestAnimatorMocked(unittest.TestCase):
         animator = WallpaperAnimator(model_name="wan22-ti2v-5b", offline=True, progress=False)
         with self.assertRaises(ValueError):
             animator.animate_frames(Image.new("RGB", (64, 64)), "ветер", loop_mode="native")
+
+    def test_animator_passes_seamless_loop_flag_only_for_looping_modes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            photo = root / "scene.png"
+            Image.new("RGB", (128, 128), (10, 20, 30)).save(photo)
+
+            captured_encode: list[tuple[str, bool, object]] = []
+
+            def _spy_encode(frames: list[Image.Image], **kw: object) -> bytes:
+                captured_encode.append((str(len(frames)), bool(kw.get("seamless_loop")), kw.get("output_fps")))
+                return b"\x00\x00\x00\x18ftypmp42"
+
+            with (
+                mock.patch("photo_video.animator.ensure_model", return_value=root / "bundle"),
+                mock.patch("photo_video.animator.ensure_upscaler", return_value=root / "upscaler.pth"),
+                mock.patch("photo_video.animator.resolve_device", return_value="cpu"),
+                mock.patch("photo_video.animator.release_memory"),
+                mock.patch("photo_video.animator.encode_prompts_isolated", return_value=("p", "n")),
+                mock.patch("photo_video.animator.encode_latents_isolated", return_value=_make_fake_encoded(9)) as vae_mock,
+                mock.patch("photo_video.animator.load_scheduler", return_value=_FakeScheduler([999.0])),
+                mock.patch(
+                    "photo_video.animator.run_denoising_stage_isolated",
+                    side_effect=lambda *a, **kw: kw["latents"],
+                ),
+                mock.patch(
+                    "photo_video.animator.decode_latents_isolated",
+                    return_value=[Image.new("RGB", (128, 128), (10, 20, 30)) for _ in range(9)],
+                ),
+                mock.patch("photo_video.animator.encode_mp4_bytes", side_effect=_spy_encode),
+            ):
+                anim = WallpaperAnimator(model_name="wan22-i2v-a14b", prompt_mode="template", offline=True, progress=False)
+                # auto -> native: last_image set, 9->8 frames, seamless_loop=True
+                anim.animate_to_mp4_bytes(photo, "wind", width=128, num_frames=9, num_inference_steps=1, fps=60)
+                self.assertIsNotNone(vae_mock.call_args.kwargs["last_image"])
+                # none: last_image is None, 9 frames kept, seamless_loop=False
+                anim.animate_to_mp4_bytes(photo, "wind", width=128, num_frames=9, num_inference_steps=1, fps=60, loop_mode="none")
+                self.assertIsNone(vae_mock.call_args.kwargs["last_image"])
+                # crossfade: last_image is None, seamless_loop=True
+                anim.animate_to_mp4_bytes(photo, "wind", width=128, num_frames=9, num_inference_steps=1, fps=60, loop_mode="crossfade")
+                self.assertIsNone(vae_mock.call_args.kwargs["last_image"])
+
+            self.assertEqual(
+                captured_encode,
+                [
+                    ("8", True, 60),
+                    ("9", False, 60),
+                    ("7", True, 60),
+                ],
+            )
 
     def test_cuda_moves_prompt_embeds_to_cuda_before_transformer_call(self) -> None:
         import contextlib
@@ -287,8 +391,10 @@ class TestAnimatorMocked(unittest.TestCase):
             with (
                 mock.patch("photo_video.animator.ensure_model", return_value=root / "bundle"),
                 mock.patch("photo_video.animator.ensure_upscaler", return_value=root / "upscaler.pth"),
+                mock.patch("photo_video.animator.ensure_rewriter", return_value=root / "rewriter"),
                 mock.patch("photo_video.animator.resolve_device", return_value="cpu"),
                 mock.patch("photo_video.animator.release_memory"),
+                mock.patch("photo_video.animator.rewrite_prompt_isolated", return_value="Fixed static camera. Gentle wind."),
                 mock.patch("photo_video.animator.encode_prompts_isolated", return_value=("p", "n")),
                 mock.patch("photo_video.animator.encode_latents_isolated", return_value=_make_fake_encoded(9)),
                 mock.patch("photo_video.animator.load_scheduler", return_value=_FakeScheduler([999.0])),
@@ -306,6 +412,111 @@ class TestAnimatorMocked(unittest.TestCase):
 
         self.assertEqual(denoise_subfolders, ["transformer"])
 
+    def test_animator_template_and_raw_modes_skip_vlm_rewriter(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            photo = root / "scene.png"
+            Image.new("RGB", (128, 128), (10, 20, 30)).save(photo)
+
+            captured_prompts: list[str] = []
+
+            def _capture_encode(_bundle: object, pos: str, _neg: str, **_kw: object) -> tuple[str, str]:
+                captured_prompts.append(pos)
+                return ("p", "n")
+
+            with (
+                mock.patch("photo_video.animator.ensure_model", return_value=root / "bundle"),
+                mock.patch("photo_video.animator.ensure_upscaler", return_value=root / "upscaler.pth"),
+                mock.patch("photo_video.animator.ensure_rewriter") as ensure_rw_mock,
+                mock.patch("photo_video.animator.rewrite_prompt_isolated") as rw_mock,
+                mock.patch("photo_video.animator.resolve_device", return_value="cpu"),
+                mock.patch("photo_video.animator.release_memory"),
+                mock.patch("photo_video.animator.encode_prompts_isolated", side_effect=_capture_encode),
+                mock.patch("photo_video.animator.encode_latents_isolated", return_value=_make_fake_encoded(9)),
+                mock.patch("photo_video.animator.load_scheduler", return_value=_FakeScheduler([999.0])),
+                mock.patch(
+                    "photo_video.animator.run_denoising_stage_isolated",
+                    side_effect=lambda *a, **kw: kw["latents"],
+                ),
+                mock.patch(
+                    "photo_video.animator.decode_latents_isolated",
+                    return_value=[Image.new("RGB", (128, 128), (10, 20, 30)) for _ in range(9)],
+                ),
+            ):
+                # Template mode with custom system prompt
+                anim_tpl = WallpaperAnimator(
+                    model_name="wan22-i2v-a14b",
+                    prompt_mode="template",
+                    system_prompt="Keep architecture completely frozen",
+                    offline=True,
+                    progress=False,
+                )
+                anim_tpl.animate_frames(photo, "падающий снег", width=128, num_frames=9, num_inference_steps=1)
+
+                # Backward-compatible enhance_prompt=False -> raw mode (skips VLM even if default is vlm)
+                anim_raw = WallpaperAnimator(model_name="wan22-i2v-a14b", offline=True, progress=False)
+                anim_raw.animate_frames(
+                    photo,
+                    "raw prompt only",
+                    enhance_prompt=False,
+                    width=128,
+                    num_frames=9,
+                    num_inference_steps=1,
+                )
+
+            ensure_rw_mock.assert_not_called()
+            rw_mock.assert_not_called()
+            self.assertEqual(len(captured_prompts), 2)
+            self.assertTrue(captured_prompts[0].startswith("Keep architecture completely frozen. падающий снег"))
+            self.assertEqual(captured_prompts[1], "raw prompt only")
+
+    def test_animator_auto_prompt_vlm_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            photo = root / "scene.png"
+            Image.new("RGB", (128, 128), (10, 20, 30)).save(photo)
+
+            with (
+                mock.patch("photo_video.animator.ensure_model", return_value=root / "bundle"),
+                mock.patch("photo_video.animator.ensure_upscaler", return_value=root / "upscaler.pth"),
+                mock.patch("photo_video.animator.ensure_rewriter", return_value=root / "rewriter"),
+                mock.patch("photo_video.animator.resolve_device", return_value="cpu"),
+                mock.patch("photo_video.animator.release_memory"),
+                mock.patch(
+                    "photo_video.animator.rewrite_prompt_isolated",
+                    return_value="Fixed static camera. Gentle mist drifts over water.",
+                ) as rw_mock,
+                mock.patch("photo_video.animator.encode_prompts_isolated", return_value=("p", "n")),
+                mock.patch("photo_video.animator.encode_latents_isolated", return_value=_make_fake_encoded(9)),
+                mock.patch("photo_video.animator.load_scheduler", return_value=_FakeScheduler([999.0])),
+                mock.patch(
+                    "photo_video.animator.run_denoising_stage_isolated",
+                    side_effect=lambda *a, **kw: kw["latents"],
+                ),
+                mock.patch(
+                    "photo_video.animator.decode_latents_isolated",
+                    return_value=[Image.new("RGB", (128, 128), (10, 20, 30)) for _ in range(9)],
+                ),
+            ):
+                anim = WallpaperAnimator(model_name="wan22-i2v-a14b", offline=True, progress=False)
+                anim.animate_frames(photo, None, auto_prompt=True, width=128, num_frames=9, num_inference_steps=1)
+
+            self.assertEqual(rw_mock.call_args.kwargs["auto_mode"], True)
+            self.assertIsNone(rw_mock.call_args.args[2])
+
+            # Validation errors for auto_prompt and incompatible raw + system_prompt / enhance_prompt
+            anim_tpl = WallpaperAnimator(model_name="wan22-i2v-a14b", prompt_mode="template", offline=True, progress=False)
+            with self.assertRaises(ValueError):
+                anim_tpl.animate_frames(photo, None, auto_prompt=True)
+            with self.assertRaises(ValueError):
+                anim.animate_frames(photo, "conflict", auto_prompt=True)
+            with self.assertRaises(ValueError):
+                anim.animate_frames(photo, "rain", prompt_mode="raw", system_prompt="keep sky still")
+            with self.assertRaises(ValueError):
+                anim.animate_frames(photo, "rain", enhance_prompt=False, system_prompt="keep sky still")
+            with self.assertRaises(ValueError):
+                anim.animate_frames(photo, "rain", prompt_mode="vlm", enhance_prompt=False)
+
 
 class TestCLI(unittest.TestCase):
     def test_list_models(self) -> None:
@@ -317,6 +528,70 @@ class TestCLI(unittest.TestCase):
         self.assertIn("wan22-i2v-a14b", text)
         self.assertIn("wan21-flf2v-14b", text)
         self.assertIn("wan22-ti2v-5b", text)
+        self.assertIn("qwen25-vl-7b", text)
+        self.assertIn("qwen25-vl-3b", text)
+        self.assertIn("цикл: native", text)
+
+    def test_show_system_prompt(self) -> None:
+        out = io.StringIO()
+        err = io.StringIO()
+        # Default model (wan22-i2v-a14b) + --loop auto now resolves to native first=last looping
+        rc = cli_main(["--show-system-prompt"], stdin=io.StringIO(""), stderr=err, stdout_text=out)
+        self.assertEqual(rc, 0)
+        self.assertIn("live-wallpaper", out.getvalue())
+        self.assertIn("first-frame-equals-last-frame", out.getvalue())
+
+        # Explicit --loop crossfade and TI2V-5B default use crossfade guidance
+        out_cf = io.StringIO()
+        rc_cf = cli_main(
+            ["--show-system-prompt", "--loop", "crossfade"],
+            stdin=io.StringIO(""),
+            stderr=err,
+            stdout_text=out_cf,
+        )
+        self.assertEqual(rc_cf, 0)
+        self.assertIn("crossfaded", out_cf.getvalue())
+
+        out_ti2v = io.StringIO()
+        rc_ti2v = cli_main(
+            ["--show-system-prompt", "--model", "wan22-ti2v-5b"],
+            stdin=io.StringIO(""),
+            stderr=err,
+            stdout_text=out_ti2v,
+        )
+        self.assertEqual(rc_ti2v, 0)
+        self.assertIn("crossfaded", out_ti2v.getvalue())
+
+        out_flf = io.StringIO()
+        rc_flf = cli_main(
+            ["--show-system-prompt", "--model", "wan21-flf2v-14b"],
+            stdin=io.StringIO(""),
+            stderr=err,
+            stdout_text=out_flf,
+        )
+        self.assertEqual(rc_flf, 0)
+        self.assertIn("first-frame-equals-last-frame", out_flf.getvalue())
+
+        out_auto = io.StringIO()
+        rc2 = cli_main(
+            ["--show-system-prompt", "--auto-prompt", "--model", "wan21-flf2v-14b", "--loop", "native"],
+            stdin=io.StringIO(""),
+            stderr=err,
+            stdout_text=out_auto,
+        )
+        self.assertEqual(rc2, 0)
+        self.assertIn("first-frame-equals-last-frame", out_auto.getvalue())
+
+        # Model that does not support native loop rejects --show-system-prompt --loop native
+        err_bad = io.StringIO()
+        rc_bad = cli_main(
+            ["--show-system-prompt", "--model", "wan22-ti2v-5b", "--loop", "native"],
+            stdin=io.StringIO(""),
+            stderr=err_bad,
+            stdout_text=io.StringIO(),
+        )
+        self.assertEqual(rc_bad, 1)
+        self.assertIn("Ошибка:", err_bad.getvalue())
 
     def test_cli_validation_error_paths(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -387,6 +662,111 @@ class TestCLI(unittest.TestCase):
             self.assertEqual(captured_kwargs["codec"], "h264")
             self.assertEqual(out_mp4.read_bytes()[4:8], b"ftyp")
             self.assertIn("Сохранено в файл", err.getvalue())
+
+    def test_cli_system_prompt_flags_and_conflicts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            photo = root / "city.png"
+            Image.new("RGB", (160, 96), (5, 45, 90)).save(photo)
+            sp_file = root / "sys_prompt.txt"
+            sp_file.write_text("Keep skyline completely static; animate neon rain only.", encoding="utf-8")
+            bad_utf8 = root / "bad_sp.txt"
+            bad_utf8.write_bytes(b"\xff\xfe\x00\x80")
+
+            # Valid custom --system-prompt-file + --auto-prompt + --rewriter-model
+            captured_init: dict[str, object] = {}
+            captured_kwargs: dict[str, object] = {}
+            orig_init = WallpaperAnimator.__init__
+
+            def _spy_init(self_obj: WallpaperAnimator, **kw: object) -> None:
+                captured_init.update(kw)
+                orig_init(self_obj, **kw)  # type: ignore[arg-type]
+
+            def _fake_animate(img: object, prompt: object, out: object, **kw: object) -> Path:
+                captured_kwargs["prompt"] = prompt
+                captured_kwargs.update(kw)
+                p = Path(out)  # type: ignore[arg-type]
+                p.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+                return p
+
+            with (
+                mock.patch.object(WallpaperAnimator, "__init__", _spy_init),
+                mock.patch.object(WallpaperAnimator, "animate_to_file", side_effect=_fake_animate),
+            ):
+                err = io.StringIO()
+                rc = cli_main(
+                    [
+                        str(photo),
+                        "--auto-prompt",
+                        "--system-prompt-file",
+                        str(sp_file),
+                        "--rewriter-model",
+                        "qwen25-vl-3b",
+                        "-o",
+                        str(root / "city.mp4"),
+                    ],
+                    stdin=io.StringIO(""),
+                    stderr=err,
+                )
+            self.assertEqual(rc, 0, err.getvalue())
+            self.assertEqual(captured_init["rewriter_name"], "qwen25-vl-3b")
+            self.assertEqual(captured_init["prompt_mode"], "vlm")
+            self.assertEqual(
+                captured_init["system_prompt"],
+                "Keep skyline completely static; animate neon rain only.",
+            )
+            self.assertIsNone(captured_kwargs["prompt"])
+            self.assertEqual(captured_kwargs["auto_prompt"], True)
+
+            # Error & conflict paths
+            error_cases = [
+                # Both --system-prompt and --system-prompt-file
+                [str(photo), "rain", "--system-prompt", "abc", "--system-prompt-file", str(sp_file)],
+                # Missing --system-prompt-file
+                [str(photo), "rain", "--system-prompt-file", str(root / "nope.txt")],
+                # Directory as --system-prompt-file
+                [str(photo), "rain", "--system-prompt-file", str(root)],
+                # Non-UTF8 --system-prompt-file
+                [str(photo), "rain", "--system-prompt-file", str(bad_utf8)],
+                # Empty --system-prompt
+                [str(photo), "rain", "--system-prompt", "   "],
+                # Conflicting prompt mode flags
+                [str(photo), "rain", "--prompt-mode", "vlm", "--no-vlm-rewrite"],
+                [str(photo), "rain", "--no-vlm-rewrite", "--no-enhance-prompt"],
+                # --auto-prompt with manual prompt
+                [str(photo), "rain", "--auto-prompt"],
+                # --auto-prompt without VLM
+                [str(photo), "--auto-prompt", "--no-vlm-rewrite"],
+                # --system-prompt incompatible with raw / --no-enhance-prompt
+                [str(photo), "rain", "--no-enhance-prompt", "--system-prompt", "keep sky still"],
+                [str(photo), "rain", "--prompt-mode", "raw", "--system-prompt-file", str(sp_file)],
+            ]
+            for argv in error_cases:
+                err = io.StringIO()
+                rc = cli_main(argv, stdin=io.StringIO(""), stderr=err)
+                self.assertEqual(rc, 1, f"Expected rc=1 for {argv}, got {rc}, stderr={err.getvalue()}")
+                self.assertIn("Ошибка:", err.getvalue())
+
+    def test_cli_download_only_respects_prompt_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with (
+                mock.patch("photo_video.cli.ensure_model", return_value=root / "m") as m_mock,
+                mock.patch("photo_video.cli.ensure_upscaler", return_value=root / "u.pth") as u_mock,
+                mock.patch("photo_video.cli.ensure_rewriter", return_value=root / "rw") as rw_mock,
+            ):
+                err = io.StringIO()
+                rc = cli_main(["--download-only", "--rewriter-model", "qwen25-vl-3b"], stderr=err)
+                self.assertEqual(rc, 0, err.getvalue())
+                m_mock.assert_called_once()
+                u_mock.assert_called_once()
+                rw_mock.assert_called_once()
+                self.assertEqual(rw_mock.call_args.kwargs["rewriter_name"], "qwen25-vl-3b")
+
+                rw_mock.reset_mock()
+                rc2 = cli_main(["--download-only", "--no-vlm-rewrite"], stderr=err)
+                self.assertEqual(rc2, 0, err.getvalue())
+                rw_mock.assert_not_called()
 
 
 if __name__ == "__main__":

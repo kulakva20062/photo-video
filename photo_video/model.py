@@ -172,7 +172,8 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
         title="Wan 2.2 I2V-A14B MoE (Q8_0, 720p)",
         description=(
             "Флагманская MoE-модель (27B параметров, 14B активных, High/Low-Noise эксперты Q8_0 по 15.4 ГБ) — "
-            "максимальное качество деталей, освещения и физики движения в 720p с поэтапной очисткой памяти."
+            "максимальное качество деталей, освещения и физики движения в 720p с нативным бесшовным циклом "
+            "(first=last кадр) и поэтапной очисткой памяти."
         ),
         files=(
             ModelFileSpec(
@@ -229,7 +230,7 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
         expand_timesteps=False,
         boundary_ratio=0.9,
         supports_native_loop=True,
-        default_loop_mode="crossfade",
+        default_loop_mode="native",
         native_fps=16,
         default_frames=49,
         default_steps=40,
@@ -894,6 +895,12 @@ def strip_model_hooks(module: Any) -> None:
         hf_hook = getattr(sub, "_hf_hook", None)
         if hf_hook is not None:
             try:
+                # Prevent AlignDevicesHook.detach_hook() from reloading offloaded weights back into RAM/VRAM
+                # right before teardown.
+                if getattr(hf_hook, "offload", False):
+                    hf_hook.offload = False
+                if hasattr(hf_hook, "weights_map"):
+                    hf_hook.weights_map = None
                 from accelerate.hooks import remove_hook_from_module
 
                 remove_hook_from_module(sub, recurse=False)
@@ -1207,6 +1214,10 @@ def encode_latents_isolated(
     device: str = "auto",
 ) -> EncodedLatents:
     """Encode input photo(s) with local AutoencoderKLWan into initial latents and free VAE memory."""
+    if last_image is not None and not spec.supports_native_loop:
+        raise ValueError(
+            f"Модель '{spec.name}' не поддерживает нативную привязку последнего кадра (last_image)."
+        )
     _preload_cuda_driver()
     import torch
     from diffusers import AutoencoderKLWan

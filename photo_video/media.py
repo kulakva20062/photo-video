@@ -156,7 +156,7 @@ def normalize_frames(raw_frames: Sequence[Any]) -> list[Image.Image]:
 def apply_loop_mode(
     frames: Sequence[Image.Image],
     *,
-    loop_mode: str = "crossfade",
+    loop_mode: str = "native",
     crossfade_frames: int | None = None,
 ) -> list[Image.Image]:
     """Post-process generated frames into a smooth looping sequence for wallpapers."""
@@ -167,12 +167,16 @@ def apply_loop_mode(
         )
 
     seq = list(frames)
-    if len(seq) <= 2 or loop_mode == "none":
+    if len(seq) <= 1 or loop_mode == "none":
         return seq
 
     if loop_mode == "native":
-        # Native FLF2V generates last_frame == first_frame; drop the duplicate closing frame.
+        # Native FLF2V generates last_frame == first_frame; drop the duplicate closing frame
+        # so playback loops cleanly back to frame 0 without a 1-frame pause at the seam.
         return seq[:-1]
+
+    if len(seq) <= 2:
+        return seq
 
     if loop_mode == "pingpong":
         return seq + list(reversed(seq[1:-1]))
@@ -244,6 +248,7 @@ def encode_mp4_bytes(
     source_fps: int = 16,
     output_fps: int | None = None,
     interpolate: bool = True,
+    seamless_loop: bool = False,
     codec: str = DEFAULT_VIDEO_CODEC,
     crf: int = DEFAULT_CRF,
 ) -> bytes:
@@ -251,7 +256,9 @@ def encode_mp4_bytes(
 
     Supports arbitrary target FPS (e.g. 24, 30, 60, 120, 200). When `output_fps > source_fps`
     and `interpolate=True`, applies optical-flow motion interpolation (`minterpolate`) for
-    fluid live wallpaper playback.
+    fluid live wallpaper playback. When `seamless_loop=True`, wraps boundary frames cyclically
+    around the seam before interpolation and trims back to the exact loop period so the
+    transition from the last frame back to frame 0 is equally interpolated without any jump.
     """
     if not frames:
         raise MediaError("Невозможно создать MP4 из пустого списка кадров.")
@@ -275,16 +282,41 @@ def encode_mp4_bytes(
 
     width = _make_even(frames[0].width)
     height = _make_even(frames[0].height)
+    total_frames = len(frames)
 
-    vf_filters: list[str] = []
-    if target_fps > source_fps and interpolate:
+    # Convert RGB -> YUV420p (BT.709 limited range) BEFORE temporal filters so minterpolate never
+    # triggers FFmpeg's default BT.601 auto_scale_0 + YUV->RGB->YUV double conversion (which shifts
+    # luma/chroma by ~4 units and runs optical flow on 3x heavier yuv444p planes).
+    vf_filters: list[str] = ["scale=out_color_matrix=bt709:out_range=tv", "format=yuv420p"]
+    use_cyclic_interp = seamless_loop and target_fps > source_fps and interpolate and total_frames >= 2
+    if use_cyclic_interp:
+        # Pick a cyclic head-padding length (>= 4) whose timestamp aligns exactly with target_fps
+        # so output frame 0 lands on the original opening frame (even for coprime rates like 16->25,
+        # 16->75, 16->165, 24->25), plus 4 tail frames to absorb minterpolate's internal lookahead
+        # drop and interpolate seamlessly across the last->first boundary.
+        align_step = source_fps // math.gcd(source_fps, target_fps)
+        pad_head = ((4 + align_step - 1) // align_step) * align_step if align_step <= 32 else 4
+        pad_tail = 4
+        start_frame = int(round(pad_head * target_fps / source_fps))
+        expected_out_frames = max(1, int(round(total_frames * target_fps / source_fps)))
         vf_filters.append(
-            f"minterpolate=fps={target_fps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1"
+            f"minterpolate=fps={target_fps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1:scd=none"
         )
+        vf_filters.append(
+            f"trim=start_frame={start_frame}:end_frame={start_frame + expected_out_frames}"
+        )
+        vf_filters.append("setpts=PTS-STARTPTS")
+        frame_indices = range(-pad_head, total_frames + pad_tail)
+    elif target_fps > source_fps and interpolate:
+        vf_filters.append(
+            f"minterpolate=fps={target_fps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1:scd=none"
+        )
+        frame_indices = range(total_frames)
     elif target_fps != source_fps:
         vf_filters.append(f"fps={target_fps}")
-    # Convert RGB -> YUV420p using BT.709 matrix for accurate HD/4K wallpaper colors.
-    vf_filters.append("scale=out_color_matrix=bt709")
+        frame_indices = range(total_frames)
+    else:
+        frame_indices = range(total_frames)
 
     ffmpeg_codec = "libx264" if codec == "h264" else "libx265"
     cmd: list[str] = [
@@ -340,7 +372,8 @@ def encode_mp4_bytes(
                 )
                 assert proc.stdin is not None
                 try:
-                    for frame in frames:
+                    for idx in frame_indices:
+                        frame = frames[idx % total_frames]
                         rgb_frame = frame if frame.mode == "RGB" else frame.convert("RGB")
                         if rgb_frame.size != (width, height):
                             rgb_frame = rgb_frame.resize((width, height), Image.Resampling.LANCZOS)

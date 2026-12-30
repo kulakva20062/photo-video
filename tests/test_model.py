@@ -148,6 +148,15 @@ class TestModelRegistryAndValidation(unittest.TestCase):
         with self.assertRaises(ValueError):
             get_model_spec("unknown-model")
 
+        # Option 1: native seamless loop (first_frame == last_frame) is the default for both
+        # flagship models, while TI2V-5B (expand_timesteps) falls back to crossfade.
+        self.assertTrue(get_model_spec("wan22-i2v-a14b").supports_native_loop)
+        self.assertEqual(get_model_spec("wan22-i2v-a14b").default_loop_mode, "native")
+        self.assertTrue(get_model_spec("wan21-flf2v-14b").supports_native_loop)
+        self.assertEqual(get_model_spec("wan21-flf2v-14b").default_loop_mode, "native")
+        self.assertFalse(get_model_spec("wan22-ti2v-5b").supports_native_loop)
+        self.assertEqual(get_model_spec("wan22-ti2v-5b").default_loop_mode, "crossfade")
+
     def test_validate_model_file_formats(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -453,6 +462,105 @@ class TestModelRegistryAndValidation(unittest.TestCase):
             max_diff = (lat - ref_latents).abs().max().item()
             self.assertLess(max_diff, 1e-5, f"Staged latents diverged from WanImageToVideoPipeline: max_diff={max_diff}")
 
+            # Also verify Wan 2.2 MoE native seamless loop (image == last_image) matches WanImageToVideoPipeline!
+            sched_loop_ref = UniPCMultistepScheduler.from_config(sched_ref.config)
+            sched_loop_staged = UniPCMultistepScheduler.from_config(sched_ref.config)
+            pipe_loop = WanImageToVideoPipeline(
+                tokenizer=None,
+                text_encoder=None,
+                vae=vae,
+                scheduler=sched_loop_ref,
+                transformer=tr_high,
+                transformer_2=tr_low,
+                boundary_ratio=0.9,
+                expand_timesteps=False,
+            )
+            with torch.inference_mode():
+                ref_loop_latents = pipe_loop(
+                    image=img,
+                    last_image=img,
+                    prompt=None,
+                    negative_prompt=None,
+                    prompt_embeds=pos_emb,
+                    negative_prompt_embeds=neg_emb,
+                    height=32,
+                    width=32,
+                    num_frames=9,
+                    num_inference_steps=4,
+                    guidance_scale=3.5,
+                    guidance_scale_2=2.5,
+                    generator=torch.Generator(device="cpu").manual_seed(42),
+                    output_type="latent",
+                ).frames
+
+            enc_loop = model_mod.encode_latents_isolated(
+                root,
+                spec,
+                img,
+                last_image=img,
+                height=32,
+                width=32,
+                num_frames=9,
+                generator=torch.Generator(device="cpu").manual_seed(42),
+                device="cpu",
+            )
+            # Check temporal conditioning mask anchors BOTH first frame (lat idx 0) and last frame (lat idx -1, ch -1)
+            mask_channels = enc_loop.condition[:, :4]
+            self.assertTrue((mask_channels[:, :, 0] == 1.0).all().item())
+            self.assertTrue((mask_channels[:, :, 1:-1] == 0.0).all().item())
+            self.assertTrue((mask_channels[:, :3, -1] == 0.0).all().item())
+            self.assertTrue((mask_channels[:, 3, -1] == 1.0).all().item())
+
+            sched_loop_staged.set_timesteps(4, device="cpu")
+            ts_loop = list(sched_loop_staged.timesteps)
+            high_ts_loop = [t for t in ts_loop if float(t) >= boundary_t]
+            low_ts_loop = [t for t in ts_loop if float(t) < boundary_t]
+
+            lat_loop = model_mod._run_denoising_loop(
+                tr_high,
+                spec=spec,
+                latents=enc_loop.latents,
+                condition=enc_loop.condition,
+                first_frame_mask=enc_loop.first_frame_mask,
+                prompt_embeds=pos_emb,
+                negative_prompt_embeds=neg_emb,
+                image_embeds=None,
+                scheduler=sched_loop_staged,
+                timesteps=high_ts_loop,
+                guidance_scale=3.5,
+                resolved_device="cpu",
+                compute_dtype=torch.float32,
+                progress=False,
+                stage_label="HighNoise",
+            )
+            lat_loop = model_mod._run_denoising_loop(
+                tr_low,
+                spec=spec,
+                latents=lat_loop,
+                condition=enc_loop.condition,
+                first_frame_mask=enc_loop.first_frame_mask,
+                prompt_embeds=pos_emb,
+                negative_prompt_embeds=neg_emb,
+                image_embeds=None,
+                scheduler=sched_loop_staged,
+                timesteps=low_ts_loop,
+                guidance_scale=2.5,
+                resolved_device="cpu",
+                compute_dtype=torch.float32,
+                progress=False,
+                stage_label="LowNoise",
+                step_offset=len(high_ts_loop),
+                total_steps=len(ts_loop),
+            )
+            loop_diff = (lat_loop - ref_loop_latents).abs().max().item()
+            self.assertLess(
+                loop_diff,
+                1e-5,
+                f"Staged Wan 2.2 MoE native loop latents diverged from WanImageToVideoPipeline: {loop_diff}",
+            )
+            # Confirm last_image conditioning actually changed the generated trajectory vs I2V without last_image
+            self.assertGreater((lat_loop - lat).abs().max().item(), 1e-4)
+
             decoded = model_mod.decode_latents_isolated(
                 root,
                 lat,
@@ -549,6 +657,19 @@ class TestModelRegistryAndValidation(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             vae.save_pretrained(str(root / "vae"))
+
+            # TI2V-5B does not support last_image conditioning and must fail fast if passed directly
+            with self.assertRaises(ValueError):
+                model_mod.encode_latents_isolated(
+                    root,
+                    spec_ti2v,
+                    img,
+                    last_image=img,
+                    height=32,
+                    width=32,
+                    num_frames=9,
+                    device="cpu",
+                )
 
             enc = model_mod.encode_latents_isolated(
                 root,

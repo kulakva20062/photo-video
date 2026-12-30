@@ -21,6 +21,18 @@ from .model import (
     MODEL_REGISTRY,
     ModelError,
     ensure_model,
+    get_model_spec,
+)
+from .prompt import (
+    DEFAULT_PROMPT_MODE,
+    SUPPORTED_PROMPT_MODES,
+    build_wallpaper_system_prompt,
+    clean_system_prompt,
+)
+from .rewriter import (
+    DEFAULT_REWRITER_NAME,
+    REWRITER_REGISTRY,
+    ensure_rewriter,
 )
 from .upscaler import ensure_upscaler
 
@@ -31,7 +43,8 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Автономная утилита для анимирования обоев: на вход фото + промпт, "
             "на выход плавное зацикленное видео MP4 с настраиваемым FPS "
-            "(Wan 2.2 / Wan 2.1 Q8_0, до 30 ГБ на каждую стадию с полной очисткой памяти между этапами)."
+            "(Qwen2.5-VL + Wan 2.2 / Wan 2.1 Q8_0 + Real-ESRGAN, <= 30 ГБ на каждую стадию "
+            "с полной очисткой памяти между этапами)."
         ),
     )
 
@@ -44,7 +57,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "prompt",
         nargs="*",
-        help="Промпт с описанием анимации (если не указан — из -p/--prompt, --prompt-file или stdin).",
+        help=(
+            "Промпт с описанием анимации (если не указан — из -p/--prompt, --prompt-file, stdin "
+            "или автоматически из фото при --auto-prompt)."
+        ),
     )
 
     io_group = parser.add_argument_group("Вход и вывод")
@@ -71,16 +87,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Прочитать промпт из UTF-8 файла ('-' для чтения из stdin).",
     )
     io_group.add_argument(
+        "--auto-prompt",
+        action="store_true",
+        help="Автоматически придумать анимацию обоев по самому фото через VLM и системный промпт.",
+    )
+    io_group.add_argument(
         "-n",
         "--negative-prompt",
         default=None,
         metavar="TEXT",
-        help="Негативный промпт (по умолчанию встроенный набор для стабильных обоев).",
-    )
-    io_group.add_argument(
-        "--no-enhance-prompt",
-        action="store_true",
-        help="Передать промпт в модель без добавления подсказок для плавных живых обоев.",
+        help="Негативный промпт (по умолчанию встроенный набор для стабильных обоев Wan 2.2).",
     )
     io_group.add_argument(
         "-o",
@@ -93,6 +109,56 @@ def build_parser() -> argparse.ArgumentParser:
         "--stdout",
         action="store_true",
         help="Вывести бинарный MP4 в stdout (эквивалент -o -).",
+    )
+
+    prompt_group = parser.add_argument_group("Системный промпт и переписывание промпта (Stage 0)")
+    prompt_group.add_argument(
+        "--prompt-mode",
+        choices=SUPPORTED_PROMPT_MODES,
+        default=None,
+        help=(
+            f"Режим подготовки промпта (по умолчанию '{DEFAULT_PROMPT_MODE}'): "
+            "'vlm' (Stage 0 Qwen2.5-VL анализирует фото + системный промпт и переписывает в оптимальный "
+            "Wan 2.2 промпт с очисткой памяти до UMT5), "
+            "'template' (структурированный шаблон обоев без загрузки VLM), "
+            "'raw' (передать промпт без изменений)."
+        ),
+    )
+    prompt_group.add_argument(
+        "--system-prompt",
+        default=None,
+        metavar="TEXT",
+        help="Свой системный промпт с правилами генерации обоев (переопределяет встроенный).",
+    )
+    prompt_group.add_argument(
+        "--system-prompt-file",
+        default=None,
+        metavar="FILE",
+        help="Прочитать системный промпт из UTF-8 файла.",
+    )
+    prompt_group.add_argument(
+        "--show-system-prompt",
+        action="store_true",
+        help="Показать встроенный системный промпт для генерации обоев и выйти.",
+    )
+    prompt_group.add_argument(
+        "--rewriter-model",
+        choices=tuple(REWRITER_REGISTRY.keys()),
+        default=DEFAULT_REWRITER_NAME,
+        help=(
+            f"Локальная VLM-модель Stage 0 для переписывания промпта "
+            f"(по умолчанию {DEFAULT_REWRITER_NAME}; <= 30 ГБ, полная выгрузка до UMT5)."
+        ),
+    )
+    prompt_group.add_argument(
+        "--no-vlm-rewrite",
+        action="store_true",
+        help="Отключить VLM-переписчик Stage 0, но оставить шаблонное улучшение (эквивалент --prompt-mode template).",
+    )
+    prompt_group.add_argument(
+        "--no-enhance-prompt",
+        action="store_true",
+        help="Передать промпт в модель без системного промпта и улучшений (эквивалент --prompt-mode raw).",
     )
 
     anim_group = parser.add_argument_group("Параметры анимации, FPS и качества MP4")
@@ -115,7 +181,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--codec",
         choices=SUPPORTED_VIDEO_CODECS,
         default=DEFAULT_VIDEO_CODEC,
-        help=f"Видеокодек MP4: 'h264' (по умолчанию, максимальная совместимость) или 'h265' (HEVC).",
+        help="Видеокодек MP4: 'h264' (по умолчанию, максимальная совместимость) или 'h265' (HEVC).",
     )
     anim_group.add_argument(
         "--crf",
@@ -165,8 +231,10 @@ def build_parser() -> argparse.ArgumentParser:
         choices=SUPPORTED_LOOP_MODES,
         default="auto",
         help=(
-            "Режим бесшовного цикла: 'auto' (лучший для модели), 'crossfade' (плавное перетекание), "
-            "'pingpong' (туда-обратно), 'native' (first=last кадр), 'none' (без сшивки)."
+            "Режим бесшовного цикла: 'auto' (по умолчанию — нативный цикл first=last для "
+            "wan22-i2v-a14b и wan21-flf2v-14b, crossfade для wan22-ti2v-5b), "
+            "'native' (нативный бесшовный цикл first=last кадр без швов и двоения), "
+            "'crossfade' (плавное перетекание), 'pingpong' (туда-обратно), 'none' (без сшивки)."
         ),
     )
     anim_group.add_argument(
@@ -201,7 +269,7 @@ def build_parser() -> argparse.ArgumentParser:
     model_group.add_argument(
         "--list-models",
         action="store_true",
-        help="Показать доступные модели, их размер на диске и характеристики, затем выйти.",
+        help="Показать доступные модели и VLM-переписчики, их размер и характеристики, затем выйти.",
     )
     model_group.add_argument(
         "--model-dir",
@@ -227,7 +295,7 @@ def build_parser() -> argparse.ArgumentParser:
     model_group.add_argument(
         "--download-only",
         action="store_true",
-        help="Только скачать выбранную модель в локальную директорию и выйти.",
+        help="Только скачать выбранные модели в локальную директорию и выйти.",
     )
     model_group.add_argument(
         "--force-download",
@@ -253,7 +321,45 @@ def _resolve_image_path(args: argparse.Namespace) -> Path:
     return Path(raw)
 
 
-def _read_prompt(args: argparse.Namespace, stdin: TextIO) -> str:
+def _resolve_prompt_mode(args: argparse.Namespace) -> str:
+    specified = sum(
+        [
+            args.prompt_mode is not None,
+            bool(args.no_vlm_rewrite),
+            bool(args.no_enhance_prompt),
+        ]
+    )
+    if specified > 1:
+        raise ValueError(
+            "Укажите только один режим промпта: --prompt-mode, --no-vlm-rewrite или --no-enhance-prompt."
+        )
+    if args.no_enhance_prompt:
+        return "raw"
+    if args.no_vlm_rewrite:
+        return "template"
+    return args.prompt_mode if args.prompt_mode is not None else DEFAULT_PROMPT_MODE
+
+
+def _read_system_prompt(args: argparse.Namespace) -> str | None:
+    if args.system_prompt is not None and args.system_prompt_file is not None:
+        raise ValueError("Нельзя одновременно указывать --system-prompt и --system-prompt-file.")
+    if args.system_prompt_file is not None:
+        sp_path = Path(args.system_prompt_file)
+        if sp_path.is_dir():
+            raise ValueError(f"Путь --system-prompt-file является директорией, а не файлом: {sp_path}")
+        if not sp_path.is_file():
+            raise FileNotFoundError(f"Файл с системным промптом не найден: {sp_path}")
+        try:
+            raw = sp_path.read_text(encoding="utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"Не удалось прочитать файл '{sp_path}' в кодировке UTF-8: {exc}") from exc
+        return clean_system_prompt(raw)
+    if args.system_prompt is not None:
+        return clean_system_prompt(args.system_prompt)
+    return None
+
+
+def _read_prompt(args: argparse.Namespace, stdin: TextIO) -> str | None:
     sources = sum(
         [
             bool(args.prompt),
@@ -261,6 +367,13 @@ def _read_prompt(args: argparse.Namespace, stdin: TextIO) -> str:
             args.prompt_file is not None,
         ]
     )
+    if args.auto_prompt:
+        if sources > 0:
+            raise ValueError(
+                "Нельзя одновременно указывать текстовый промпт и флаг --auto-prompt."
+            )
+        return None
+
     if sources > 1:
         raise ValueError("Укажите промпт одним способом: позиционно, через -p/--prompt или через --prompt-file.")
 
@@ -287,7 +400,8 @@ def _read_prompt(args: argparse.Namespace, stdin: TextIO) -> str:
         return stdin.read()
 
     raise ValueError(
-        "Не передан промпт. Укажите описание анимации аргументом, через -p/--prompt, --prompt-file или stdin."
+        "Не передан промпт. Укажите описание анимации аргументом, через -p/--prompt, --prompt-file, stdin "
+        "или используйте --auto-prompt."
     )
 
 
@@ -309,7 +423,7 @@ def _resolve_output(args: argparse.Namespace, image_path: Path) -> tuple[bool, P
 
 def _format_models_list() -> str:
     lines = [
-        "Доступные модели (автономная установка в ./models, <= 30 ГБ на каждую стадию, очистка памяти между этапами):"
+        "Доступные видеомодели (автономная установка в ./models, <= 30 ГБ на каждую стадию, очистка памяти между этапами):"
     ]
     for spec in MODEL_REGISTRY.values():
         default_mark = " [по умолчанию]" if spec.name == DEFAULT_MODEL_NAME else ""
@@ -319,6 +433,17 @@ def _format_models_list() -> str:
             f"{spec.native_fps} fps, цикл: {spec.default_loop_mode})"
         )
         lines.append(f"      {spec.description}")
+
+    lines.append("")
+    lines.append(
+        "Доступные VLM-переписчики промпта Stage 0 (--rewriter-model, <= 30 ГБ, полная выгрузка до UMT5):"
+    )
+    for rspec in REWRITER_REGISTRY.values():
+        default_mark = " [по умолчанию]" if rspec.name == DEFAULT_REWRITER_NAME else ""
+        lines.append(
+            f"  - {rspec.name}{default_mark}: {rspec.title} (~{rspec.total_size_gb:.2f} ГБ)"
+        )
+        lines.append(f"      {rspec.description}")
     return "\n".join(lines)
 
 
@@ -346,8 +471,36 @@ def main(
             out_text.flush()
             return 0
 
+        if args.show_system_prompt:
+            custom_sp = _read_system_prompt(args)
+            spec = get_model_spec(args.model)
+            if args.loop_mode == "auto":
+                loop_arg = spec.default_loop_mode
+            elif args.loop_mode == "native" and not spec.supports_native_loop:
+                raise ValueError(
+                    f"Модель '{spec.name}' не поддерживает нативный цикл (--loop native). "
+                    "Используйте --loop crossfade, --loop pingpong или выберите --model wan22-i2v-a14b / wan21-flf2v-14b."
+                )
+            else:
+                loop_arg = args.loop_mode
+            effective_sp = build_wallpaper_system_prompt(
+                custom_sp,
+                loop_mode=loop_arg,
+                auto_mode=args.auto_prompt,
+            )
+            out_text.write(effective_sp + "\n")
+            out_text.flush()
+            return 0
+
         if args.offline and args.force_download:
             raise ValueError("Нельзя одновременно использовать --offline и --force-download.")
+
+        prompt_mode = _resolve_prompt_mode(args)
+        system_prompt = _read_system_prompt(args)
+        if prompt_mode == "raw" and system_prompt is not None:
+            raise ValueError(
+                "Флаги --system-prompt / --system-prompt-file несовместимы с режимом 'raw' (--no-enhance-prompt)."
+            )
 
         if args.download_only:
             bundle_dir = ensure_model(
@@ -367,14 +520,29 @@ def main(
             )
             log(f"Модель готова: {bundle_dir}")
             log(f"Апскейлер готов: {upscaler_path}")
+            if prompt_mode == "vlm":
+                rewriter_dir = ensure_rewriter(
+                    rewriter_name=args.rewriter_model,
+                    model_dir=args.model_dir,
+                    offline=args.offline,
+                    force_download=args.force_download,
+                    progress=not args.quiet,
+                    progress_stream=err_stream,
+                )
+                log(f"VLM-переписчик готов: {rewriter_dir}")
             return 0
 
         image_path = _resolve_image_path(args)
         prompt = _read_prompt(args, in_stream)
+        if args.auto_prompt and prompt_mode != "vlm":
+            raise ValueError("Флаг --auto-prompt требует VLM-переписчик (--prompt-mode vlm).")
         to_stdout, output_path = _resolve_output(args, image_path)
 
         animator = WallpaperAnimator(
             model_name=args.model,
+            rewriter_name=args.rewriter_model,
+            prompt_mode=prompt_mode,
+            system_prompt=system_prompt,
             model_dir=args.model_dir,
             device=args.device,
             offline=args.offline,
@@ -385,7 +553,10 @@ def main(
 
         common_kwargs = {
             "negative_prompt": args.negative_prompt,
-            "enhance_prompt": not args.no_enhance_prompt,
+            "enhance_prompt": prompt_mode != "raw",
+            "prompt_mode": prompt_mode,
+            "system_prompt": system_prompt,
+            "auto_prompt": args.auto_prompt,
             "width": args.width,
             "height": args.height,
             "num_frames": args.frames,

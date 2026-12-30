@@ -1,8 +1,7 @@
-"""Image preparation, seamless looping, and high-quality GIF encoding."""
+"""Image preparation, seamless looping, and high-quality MP4 encoding."""
 
 from __future__ import annotations
 
-import io
 import math
 import os
 import shutil
@@ -17,11 +16,13 @@ import numpy as np
 from PIL import Image, ImageOps
 
 SUPPORTED_LOOP_MODES: tuple[str, ...] = ("auto", "crossfade", "pingpong", "native", "none")
-SUPPORTED_GIF_ENCODERS: tuple[str, ...] = ("auto", "ffmpeg", "pillow")
+SUPPORTED_VIDEO_CODECS: tuple[str, ...] = ("h264", "h265")
+DEFAULT_VIDEO_CODEC = "h264"
+DEFAULT_CRF = 16
 
 
 class MediaError(RuntimeError):
-    """Base error for image processing or GIF encoding."""
+    """Base error for image processing or MP4 video encoding."""
 
 
 def load_photo(image_path: Path | str) -> Image.Image:
@@ -192,17 +193,23 @@ def apply_loop_mode(
 
     for idx in range(body_len):
         if idx < overlap:
-            # Cosine ease-in-out blend: at idx=0 weights favor tail end, transitioning cleanly to head.
+            # Cosine ease-in-out blend: transitions seamlessly from tail end into head.
             t = (idx + 1) / (overlap + 1)
             alpha = 0.5 * (1.0 - math.cos(math.pi * t))
             head_arr = arrays[idx]
             tail_arr = arrays[body_len + idx]
             mixed = alpha * head_arr + (1.0 - alpha) * tail_arr
-            blended.append(Image.fromarray(np.rint(np.clip(mixed, 0.0, 255.0)).astype(np.uint8), mode="RGB"))
+            blended.append(
+                Image.fromarray(np.rint(np.clip(mixed, 0.0, 255.0)).astype(np.uint8), mode="RGB")
+            )
         else:
             blended.append(seq[idx])
 
     return blended
+
+
+def _make_even(value: int) -> int:
+    return max(2, value - (value % 2))
 
 
 def resize_frames(
@@ -211,7 +218,7 @@ def resize_frames(
     max_width: int | None = None,
     max_height: int | None = None,
 ) -> list[Image.Image]:
-    """Optionally scale output frames while preserving aspect ratio."""
+    """Optionally scale output frames while preserving aspect ratio (even dimensions for YUV420p)."""
     if not frames or (max_width is None and max_height is None):
         return list(frames)
 
@@ -227,64 +234,103 @@ def resize_frames(
     if scale >= 1.0:
         return list(frames)
 
-    new_w = max(2, int(round(orig_w * scale)))
-    new_h = max(2, int(round(orig_h * scale)))
+    new_w = _make_even(int(round(orig_w * scale)))
+    new_h = _make_even(int(round(orig_h * scale)))
     return [frame.resize((new_w, new_h), Image.Resampling.LANCZOS) for frame in frames]
 
 
-def _encode_gif_ffmpeg(
+def encode_mp4_bytes(
     frames: Sequence[Image.Image],
     *,
-    source_fps: int,
-    output_fps: int,
-    colors: int,
-    interpolate: bool,
+    source_fps: int = 16,
+    output_fps: int | None = None,
+    interpolate: bool = True,
+    codec: str = DEFAULT_VIDEO_CODEC,
+    crf: int = DEFAULT_CRF,
 ) -> bytes:
+    """Encode RGB PIL frames into a high-quality MP4 video via ffmpeg.
+
+    Supports arbitrary target FPS (e.g. 24, 30, 60, 120, 200). When `output_fps > source_fps`
+    and `interpolate=True`, applies optical-flow motion interpolation (`minterpolate`) for
+    fluid live wallpaper playback.
+    """
+    if not frames:
+        raise MediaError("Невозможно создать MP4 из пустого списка кадров.")
+    if source_fps <= 0:
+        raise ValueError(f"source_fps должен быть положительным, получено {source_fps}")
+    target_fps = output_fps if output_fps is not None else source_fps
+    if target_fps <= 0:
+        raise ValueError(f"fps должен быть положительным, получено {target_fps}")
+    if codec not in SUPPORTED_VIDEO_CODECS:
+        raise ValueError(
+            f"Неподдерживаемый кодек {codec!r}. Доступны: {', '.join(SUPPORTED_VIDEO_CODECS)}"
+        )
+    if not (0 <= crf <= 51):
+        raise ValueError(f"Параметр CRF должен быть в диапазоне 0–51 (получено {crf}).")
+
     ffmpeg_bin = shutil.which("ffmpeg")
     if ffmpeg_bin is None:
-        raise MediaError("ffmpeg не найден в PATH.")
-
-    width, height = frames[0].size
-    raw_rgb = b"".join(frame.convert("RGB").resize((width, height)).tobytes() for frame in frames)
-
-    filters: list[str] = []
-    if interpolate and output_fps > source_fps:
-        filters.append(
-            f"minterpolate=fps={output_fps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1"
+        raise MediaError(
+            "ffmpeg не найден в PATH. Установите ffmpeg для кодирования видео в MP4."
         )
-    elif output_fps != source_fps:
-        filters.append(f"fps={output_fps}")
 
-    pre_chain = (",".join(filters) + ",") if filters else ""
-    filter_complex = (
-        f"[0:v]{pre_chain}split[s0][s1];"
-        f"[s0]palettegen=max_colors={colors}:stats_mode=diff:reserve_transparent=0[p];"
-        f"[s1][p]paletteuse=dither=sierra2_4a:diff_mode=rectangle"
+    width = _make_even(frames[0].width)
+    height = _make_even(frames[0].height)
+    raw_rgb = b"".join(
+        frame.convert("RGB").resize((width, height), Image.Resampling.LANCZOS).tobytes()
+        if frame.size != (width, height)
+        else frame.convert("RGB").tobytes()
+        for frame in frames
     )
 
-    with tempfile.TemporaryDirectory(prefix="photo-video_gif_") as tmp_dir:
-        out_path = Path(tmp_dir) / "out.gif"
-        cmd = [
-            ffmpeg_bin,
-            "-y",
-            "-loglevel",
-            "error",
-            "-f",
-            "rawvideo",
+    vf_filters: list[str] = []
+    if target_fps > source_fps and interpolate:
+        vf_filters.append(
+            f"minterpolate=fps={target_fps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1"
+        )
+    elif target_fps != source_fps:
+        vf_filters.append(f"fps={target_fps}")
+
+    ffmpeg_codec = "libx264" if codec == "h264" else "libx265"
+    cmd: list[str] = [
+        ffmpeg_bin,
+        "-y",
+        "-loglevel",
+        "error",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "-s",
+        f"{width}x{height}",
+        "-r",
+        str(source_fps),
+        "-i",
+        "pipe:0",
+    ]
+    if vf_filters:
+        cmd.extend(["-vf", ",".join(vf_filters)])
+
+    cmd.extend(
+        [
+            "-c:v",
+            ffmpeg_codec,
+            "-preset",
+            "medium",
+            "-crf",
+            str(crf),
             "-pix_fmt",
-            "rgb24",
-            "-s",
-            f"{width}x{height}",
-            "-r",
-            str(source_fps),
-            "-i",
-            "pipe:0",
-            "-filter_complex",
-            filter_complex,
-            "-loop",
-            "0",
-            str(out_path),
+            "yuv420p",
+            "-movflags",
+            "+faststart",
         ]
+    )
+    if codec == "h265":
+        cmd.extend(["-tag:v", "hvc1"])
+
+    with tempfile.TemporaryDirectory(prefix="photo-video_mp4_") as tmp_dir:
+        out_path = Path(tmp_dir) / "out.mp4"
+        cmd.append(str(out_path))
         try:
             proc = subprocess.run(
                 cmd,
@@ -301,96 +347,30 @@ def _encode_gif_ffmpeg(
             raise MediaError(f"ffmpeg завершился с кодом {proc.returncode}" + (f": {err}" if err else ""))
 
         data = out_path.read_bytes()
-        if not data.startswith((b"GIF87a", b"GIF89a")):
-            raise MediaError("ffmpeg вернул некорректный GIF-поток.")
+        if len(data) < 12 or data[4:8] != b"ftyp":
+            raise MediaError("ffmpeg вернул некорректный MP4-поток.")
         return data
 
 
-def _encode_gif_pillow(
-    frames: Sequence[Image.Image],
-    *,
-    output_fps: int,
-    colors: int,
-) -> bytes:
-    quantized: list[Image.Image] = []
-    for frame in frames:
-        q = frame.convert("RGB").quantize(
-            colors=colors,
-            method=Image.Quantize.MEDIANCUT,
-            dither=Image.Dither.FLOYDSTEINBERG,
-        )
-        quantized.append(q)
-
-    duration_ms = max(20, int(round(1000.0 / max(1, output_fps))))
-    buf = io.BytesIO()
-    quantized[0].save(
-        buf,
-        format="GIF",
-        save_all=True,
-        append_images=quantized[1:],
-        duration=duration_ms,
-        loop=0,
-        optimize=True,
-        disposal=2,
-    )
-    return buf.getvalue()
-
-
-def encode_gif_bytes(
-    frames: Sequence[Image.Image],
-    *,
-    source_fps: int = 16,
-    output_fps: int | None = None,
-    colors: int = 256,
-    interpolate: bool = False,
-    encoder: str = "auto",
-) -> bytes:
-    """Encode a list of RGB PIL images into a high-quality looping GIF."""
-    if not frames:
-        raise MediaError("Невозможно создать GIF из пустого списка кадров.")
-    if source_fps <= 0:
-        raise ValueError(f"source_fps должен быть положительным, получено {source_fps}")
-    target_fps = output_fps if output_fps is not None else source_fps
-    if target_fps <= 0:
-        raise ValueError(f"fps должен быть положительным, получено {target_fps}")
-    if not (2 <= colors <= 256):
-        raise ValueError(f"Количество цветов палитры GIF должно быть от 2 до 256 (получено {colors}).")
-    if encoder not in SUPPORTED_GIF_ENCODERS:
-        raise ValueError(
-            f"Неподдерживаемый энкодер GIF {encoder!r}. Доступны: {', '.join(SUPPORTED_GIF_ENCODERS)}"
-        )
-
-    use_ffmpeg = encoder == "ffmpeg" or (encoder == "auto" and shutil.which("ffmpeg") is not None)
-    if use_ffmpeg:
-        return _encode_gif_ffmpeg(
-            frames,
-            source_fps=source_fps,
-            output_fps=target_fps,
-            colors=colors,
-            interpolate=interpolate,
-        )
-    return _encode_gif_pillow(frames, output_fps=target_fps, colors=colors)
-
-
-def save_gif(
+def save_mp4(
     output_path: Path | str,
-    gif_bytes: bytes,
+    mp4_bytes: bytes,
 ) -> Path:
-    """Write GIF bytes atomically to `output_path`."""
+    """Write MP4 bytes atomically to `output_path`."""
     path = Path(output_path)
     if path.exists() and path.is_dir():
         raise MediaError(f"Путь вывода является директорией: {path}")
 
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(prefix=".photo-video_", suffix=".gif", dir=str(path.parent))
+        fd, tmp_name = tempfile.mkstemp(prefix=".photo-video_", suffix=".mp4", dir=str(path.parent))
         os.close(fd)
     except OSError as exc:
         raise MediaError(f"Не удалось создать выходной файл '{path}': {exc}") from exc
 
     tmp_path = Path(tmp_name)
     try:
-        tmp_path.write_bytes(gif_bytes)
+        tmp_path.write_bytes(mp4_bytes)
         os.replace(tmp_path, path)
         return path
     except BaseException:
@@ -398,16 +378,16 @@ def save_gif(
         raise
 
 
-def write_gif_stdout(
-    gif_bytes: bytes,
+def write_mp4_stdout(
+    mp4_bytes: bytes,
     *,
     stream: BinaryIO | None = None,
 ) -> int:
-    """Write binary GIF bytes to stdout (or a provided binary stream)."""
+    """Write binary MP4 bytes to stdout (or a provided binary stream)."""
     out = stream if stream is not None else sys.stdout.buffer
     try:
-        out.write(gif_bytes)
+        out.write(mp4_bytes)
         out.flush()
     except BrokenPipeError:
         return 0
-    return len(gif_bytes)
+    return len(mp4_bytes)

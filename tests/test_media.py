@@ -1,9 +1,11 @@
-"""Unit tests for photo loading, aspect-preserving resize, seamless looping, and GIF encoding."""
+"""Unit tests for photo loading, aspect-preserving resize, seamless looping, and MP4 encoding."""
 
 from __future__ import annotations
 
 import io
+import json
 import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -15,14 +17,14 @@ from photo_video.media import (
     MediaError,
     apply_loop_mode,
     compute_target_size,
-    encode_gif_bytes,
+    encode_mp4_bytes,
     load_photo,
     normalize_frame_count,
     normalize_frames,
     prepare_photo_for_model,
     resize_frames,
-    save_gif,
-    write_gif_stdout,
+    save_mp4,
+    write_mp4_stdout,
 )
 
 
@@ -39,6 +41,27 @@ def _make_gradient_frames(count: int = 16, size: tuple[int, int] = (96, 64)) -> 
         arr = np.stack([np.broadcast_to(r, (h, w)), np.broadcast_to(g, (h, w)), b], axis=-1)
         frames.append(Image.fromarray(arr, mode="RGB"))
     return frames
+
+
+def _probe_video(path: Path) -> dict[str, object]:
+    proc = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=codec_name,width,height,r_frame_rate,avg_frame_rate,nb_frames",
+            "-of",
+            "json",
+            str(path),
+        ],
+        capture_output=True,
+        check=True,
+    )
+    info = json.loads(proc.stdout.decode("utf-8"))
+    return info["streams"][0]
 
 
 class TestMediaProcessing(unittest.TestCase):
@@ -64,25 +87,21 @@ class TestMediaProcessing(unittest.TestCase):
                 load_photo(corrupt)
 
     def test_compute_target_size_preserves_aspect_and_alignment(self) -> None:
-        # 16:9 desktop wallpaper -> aligned to 16, area <= 832*480
         w, h = compute_target_size(3840, 2160, max_area=832 * 480, multiple=16)
         self.assertEqual(w % 16, 0)
         self.assertEqual(h % 16, 0)
         self.assertLessEqual(w * h, 832 * 480)
         self.assertAlmostEqual(w / h, 16 / 9, delta=0.1)
 
-        # 9:16 phone wallpaper -> stays portrait
         pw, ph = compute_target_size(1080, 1920, max_area=832 * 480, multiple=16)
         self.assertLess(pw, ph)
         self.assertEqual(pw % 16, 0)
         self.assertEqual(ph % 16, 0)
 
-        # Multiple of 32 for Wan 2.2 TI2V-5B
         w32, h32 = compute_target_size(1920, 1080, max_area=1024 * 576, multiple=32)
         self.assertEqual(w32 % 32, 0)
         self.assertEqual(h32 % 32, 0)
 
-        # Explicit width keeps aspect ratio
         ew, eh = compute_target_size(1920, 1080, width=640, multiple=16)
         self.assertEqual(ew, 640)
         self.assertEqual(eh % 16, 0)
@@ -119,60 +138,99 @@ class TestMediaProcessing(unittest.TestCase):
         self.assertEqual(len(native), 19)
 
         pp = apply_loop_mode(frames, loop_mode="pingpong")
-        self.assertEqual(len(pp), 38)  # 20 + 18 reversed middle frames
+        self.assertEqual(len(pp), 38)
 
         cf = apply_loop_mode(frames, loop_mode="crossfade", crossfade_frames=5)
-        self.assertEqual(len(cf), 15)  # 20 - 5 overlapped frames
+        self.assertEqual(len(cf), 15)
 
-    def test_resize_frames(self) -> None:
+    def test_resize_frames_keeps_even_dimensions(self) -> None:
         frames = _make_gradient_frames(4, size=(200, 100))
-        resized = resize_frames(frames, max_width=100)
-        self.assertEqual(resized[0].size, (100, 50))
-        # Should not upscale if max_width > current width
+        resized = resize_frames(frames, max_width=101)
+        self.assertEqual(resized[0].width % 2, 0)
+        self.assertEqual(resized[0].height % 2, 0)
         kept = resize_frames(frames, max_width=400)
         self.assertEqual(kept[0].size, (200, 100))
 
-    def test_encode_gif_pillow_and_save_atomic(self) -> None:
+    @unittest.skipUnless(shutil.which("ffmpeg") is not None, "ffmpeg not available")
+    def test_encode_mp4_h264_save_atomic_and_stdout(self) -> None:
         frames = _make_gradient_frames(12, size=(96, 64))
-        gif_bytes = encode_gif_bytes(frames, source_fps=16, output_fps=16, colors=128, encoder="pillow")
-        self.assertTrue(gif_bytes.startswith((b"GIF87a", b"GIF89a")))
-
-        with Image.open(io.BytesIO(gif_bytes)) as opened:
-            self.assertEqual(opened.format, "GIF")
-            self.assertEqual(opened.size, (96, 64))
-            self.assertEqual(getattr(opened, "n_frames", 1), 12)
-            self.assertEqual(opened.info.get("loop"), 0)
+        mp4_bytes = encode_mp4_bytes(
+            frames,
+            source_fps=16,
+            output_fps=60,
+            interpolate=True,
+            codec="h264",
+            crf=18,
+        )
+        self.assertEqual(mp4_bytes[4:8], b"ftyp")
 
         with tempfile.TemporaryDirectory() as tmp:
-            out = Path(tmp) / "sub" / "wallpaper.gif"
-            saved = save_gif(out, gif_bytes)
+            out = Path(tmp) / "sub" / "wallpaper.mp4"
+            saved = save_mp4(out, mp4_bytes)
             self.assertEqual(saved, out)
-            self.assertEqual(out.read_bytes(), gif_bytes)
+            self.assertEqual(out.read_bytes(), mp4_bytes)
+
+            if shutil.which("ffprobe") is not None:
+                stream = _probe_video(out)
+                self.assertEqual(stream["codec_name"], "h264")
+                self.assertEqual(stream["width"], 96)
+                self.assertEqual(stream["height"], 64)
+                self.assertEqual(stream["r_frame_rate"], "60/1")
+                self.assertGreater(int(stream["nb_frames"]), 25)
 
             with self.assertRaises(MediaError):
-                save_gif(Path(tmp), gif_bytes)
+                save_mp4(Path(tmp), mp4_bytes)
 
         stdout_buf = io.BytesIO()
-        written = write_gif_stdout(gif_bytes, stream=stdout_buf)
-        self.assertEqual(written, len(gif_bytes))
-        self.assertEqual(stdout_buf.getvalue(), gif_bytes)
+        written = write_mp4_stdout(mp4_bytes, stream=stdout_buf)
+        self.assertEqual(written, len(mp4_bytes))
+        self.assertEqual(stdout_buf.getvalue(), mp4_bytes)
 
-    @unittest.skipUnless(shutil.which("ffmpeg") is not None, "ffmpeg not available")
-    def test_encode_gif_ffmpeg_two_pass_palette_and_interpolation(self) -> None:
-        frames = _make_gradient_frames(12, size=(96, 64))
-        gif_bytes = encode_gif_bytes(
+    @unittest.skipUnless(
+        shutil.which("ffmpeg") is not None and shutil.which("ffprobe") is not None,
+        "ffmpeg/ffprobe not available",
+    )
+    def test_encode_mp4_high_fps_200_and_h265(self) -> None:
+        frames = _make_gradient_frames(8, size=(64, 48))
+
+        mp4_200 = encode_mp4_bytes(
+            frames,
+            source_fps=16,
+            output_fps=200,
+            interpolate=True,
+            codec="h264",
+            crf=20,
+        )
+        mp4_h265 = encode_mp4_bytes(
             frames,
             source_fps=16,
             output_fps=24,
-            colors=256,
-            interpolate=True,
-            encoder="ffmpeg",
+            interpolate=False,
+            codec="h265",
+            crf=22,
         )
-        self.assertTrue(gif_bytes.startswith((b"GIF87a", b"GIF89a")))
-        with Image.open(io.BytesIO(gif_bytes)) as opened:
-            self.assertEqual(opened.format, "GIF")
-            self.assertEqual(opened.size, (96, 64))
-            self.assertGreater(getattr(opened, "n_frames", 1), 12)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p200 = save_mp4(Path(tmp) / "fast200.mp4", mp4_200)
+            s200 = _probe_video(p200)
+            self.assertEqual(s200["r_frame_rate"], "200/1")
+            self.assertGreater(int(s200["nb_frames"]), 50)
+
+            p265 = save_mp4(Path(tmp) / "hevc.mp4", mp4_h265)
+            s265 = _probe_video(p265)
+            self.assertEqual(s265["codec_name"], "hevc")
+            self.assertEqual(s265["r_frame_rate"], "24/1")
+
+    def test_encode_mp4_validation_errors(self) -> None:
+        frames = _make_gradient_frames(4, size=(64, 48))
+        with self.assertRaises(MediaError):
+            encode_mp4_bytes([])
+        with self.assertRaises(ValueError):
+            encode_mp4_bytes(frames, output_fps=0)
+        with self.assertRaises(ValueError):
+            encode_mp4_bytes(frames, codec="vp9")
+        with self.assertRaises(ValueError):
+            encode_mp4_bytes(frames, crf=99)
 
 
 if __name__ == "__main__":

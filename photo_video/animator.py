@@ -9,19 +9,21 @@ from typing import Any, BinaryIO, TextIO
 from PIL import Image
 
 from .media import (
-    SUPPORTED_GIF_ENCODERS,
+    DEFAULT_CRF,
+    DEFAULT_VIDEO_CODEC,
     SUPPORTED_LOOP_MODES,
+    SUPPORTED_VIDEO_CODECS,
     MediaError,
     apply_loop_mode,
     compute_target_size,
-    encode_gif_bytes,
+    encode_mp4_bytes,
     load_photo,
     normalize_frame_count,
     normalize_frames,
     prepare_photo_for_model,
     resize_frames,
-    save_gif,
-    write_gif_stdout,
+    save_mp4,
+    write_mp4_stdout,
 )
 from .model import (
     DEFAULT_MODEL_NAME,
@@ -36,7 +38,7 @@ from .prompt import prepare_prompts
 
 
 class WallpaperAnimator:
-    """Autonomous photo-to-GIF wallpaper animation engine."""
+    """Autonomous photo-to-MP4 wallpaper animation engine."""
 
     def __init__(
         self,
@@ -180,7 +182,6 @@ class WallpaperAnimator:
         bundle = self.ensure_downloaded()
 
         # Stage 1: Isolated text encoding to keep peak system RAM well below 30 GB.
-        # Release any previously cached diffusion pipeline first if re-running on constrained RAM.
         self._release_pipeline()
         prompt_embeds, negative_prompt_embeds = encode_prompts_isolated(
             bundle,
@@ -235,7 +236,7 @@ class WallpaperAnimator:
         )
         return looped, self.spec.native_fps
 
-    def animate_to_gif_bytes(
+    def animate_to_mp4_bytes(
         self,
         image: Image.Image | Path | str,
         prompt: str,
@@ -252,19 +253,19 @@ class WallpaperAnimator:
         loop_mode: str = "auto",
         crossfade_frames: int | None = None,
         fps: int | None = None,
-        interpolate: bool = False,
-        gif_max_width: int | None = None,
-        gif_max_height: int | None = None,
-        colors: int = 256,
-        encoder: str = "auto",
+        interpolate: bool = True,
+        video_max_width: int | None = None,
+        video_max_height: int | None = None,
+        codec: str = DEFAULT_VIDEO_CODEC,
+        crf: int = DEFAULT_CRF,
     ) -> bytes:
-        """Generate animated wallpaper from `image` + `prompt` and return encoded GIF bytes."""
-        if encoder not in SUPPORTED_GIF_ENCODERS:
+        """Generate animated wallpaper from `image` + `prompt` and return encoded MP4 bytes."""
+        if codec not in SUPPORTED_VIDEO_CODECS:
             raise ValueError(
-                f"Неподдерживаемый энкодер GIF {encoder!r}. Доступны: {', '.join(SUPPORTED_GIF_ENCODERS)}"
+                f"Неподдерживаемый кодек {codec!r}. Доступны: {', '.join(SUPPORTED_VIDEO_CODECS)}"
             )
-        if not (2 <= colors <= 256):
-            raise ValueError(f"Количество цветов палитры GIF должно быть от 2 до 256 (получено {colors}).")
+        if not (0 <= crf <= 51):
+            raise ValueError(f"Параметр CRF должен быть в диапазоне 0–51 (получено {crf}).")
         if fps is not None and fps <= 0:
             raise ValueError(f"fps должен быть положительным, получено {fps}")
 
@@ -283,14 +284,14 @@ class WallpaperAnimator:
             loop_mode=loop_mode,
             crossfade_frames=crossfade_frames,
         )
-        scaled = resize_frames(frames, max_width=gif_max_width, max_height=gif_max_height)
-        return encode_gif_bytes(
+        scaled = resize_frames(frames, max_width=video_max_width, max_height=video_max_height)
+        return encode_mp4_bytes(
             scaled,
             source_fps=source_fps,
             output_fps=fps,
-            colors=colors,
             interpolate=interpolate,
-            encoder=encoder,
+            codec=codec,
+            crf=crf,
         )
 
     def animate_to_file(
@@ -300,13 +301,13 @@ class WallpaperAnimator:
         output_path: Path | str,
         **kwargs: Any,
     ) -> Path:
-        """Generate animated wallpaper GIF and write it atomically to `output_path`."""
+        """Generate animated wallpaper MP4 and write it atomically to `output_path`."""
         out_path = Path(output_path)
         if out_path.exists() and out_path.is_dir():
             raise MediaError(f"Путь вывода является директорией: {out_path}")
 
-        gif_bytes = self.animate_to_gif_bytes(image, prompt, **kwargs)
-        return save_gif(out_path, gif_bytes)
+        mp4_bytes = self.animate_to_mp4_bytes(image, prompt, **kwargs)
+        return save_mp4(out_path, mp4_bytes)
 
     def animate_to_stdout(
         self,
@@ -316,6 +317,6 @@ class WallpaperAnimator:
         stdout_stream: BinaryIO | None = None,
         **kwargs: Any,
     ) -> int:
-        """Generate animated wallpaper GIF and write raw GIF bytes to stdout."""
-        gif_bytes = self.animate_to_gif_bytes(image, prompt, **kwargs)
-        return write_gif_stdout(gif_bytes, stream=stdout_stream)
+        """Generate animated wallpaper MP4 and write raw MP4 bytes to stdout."""
+        mp4_bytes = self.animate_to_mp4_bytes(image, prompt, **kwargs)
+        return write_mp4_stdout(mp4_bytes, stream=stdout_stream)

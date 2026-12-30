@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import shutil
 import tempfile
 import types
 import unittest
@@ -35,13 +36,14 @@ class _FakePipe:
 
 
 class TestAnimatorMocked(unittest.TestCase):
-    def test_animator_two_stage_flow_and_gif_output(self) -> None:
+    @unittest.skipUnless(shutil.which("ffmpeg") is not None, "ffmpeg not available")
+    def test_animator_two_stage_flow_and_mp4_output(self) -> None:
         fake_pipe = _FakePipe()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             photo = root / "scene.png"
             Image.new("RGB", (640, 360), (20, 80, 140)).save(photo)
-            out_gif = root / "scene.gif"
+            out_mp4 = root / "scene.mp4"
 
             with (
                 mock.patch("photo_video.animator.ensure_model", return_value=root / "bundle"),
@@ -58,16 +60,17 @@ class TestAnimatorMocked(unittest.TestCase):
                 saved = animator.animate_to_file(
                     photo,
                     "плавное движение облаков",
-                    out_gif,
+                    out_mp4,
                     width=128,
                     num_frames=17,
                     num_inference_steps=4,
+                    fps=60,
                     seed=7,
-                    encoder="pillow",
                 )
 
-            self.assertEqual(saved, out_gif)
-            self.assertTrue(out_gif.read_bytes().startswith((b"GIF87a", b"GIF89a")))
+            self.assertEqual(saved, out_mp4)
+            data = out_mp4.read_bytes()
+            self.assertEqual(data[4:8], b"ftyp")
             enc_mock.assert_called_once()
             load_mock.assert_called_once()
             self.assertEqual(len(fake_pipe.calls), 1)
@@ -147,7 +150,7 @@ class TestCLI(unittest.TestCase):
                 # Conflicting offline + force-download
                 ["--offline", "--force-download", "--download-only"],
                 # Conflicting --stdout and -o file
-                [str(photo), "ветер", "--stdout", "-o", str(root / "out.gif")],
+                [str(photo), "ветер", "--stdout", "-o", str(root / "out.mp4")],
                 # Conflicting prompt sources
                 [str(photo), "ветер", "-p", "дождь"],
                 # Nonexistent prompt file
@@ -172,25 +175,33 @@ class TestCLI(unittest.TestCase):
             root = Path(tmp)
             photo = root / "lake.png"
             Image.new("RGB", (160, 96), (5, 45, 90)).save(photo)
-            out_gif = root / "lake_anim.gif"
+            out_mp4 = root / "lake_anim.mp4"
+
+            captured_kwargs: dict[str, object] = {}
+
+            def _fake_animate(img: object, prompt: object, out: object, **kw: object) -> Path:
+                captured_kwargs.update(kw)
+                p = Path(out)  # type: ignore[arg-type]
+                p.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+                return p
 
             with mock.patch.object(
                 WallpaperAnimator,
                 "animate_to_file",
-                side_effect=lambda img, prompt, out, **kw: (
-                    Path(out).write_bytes(b"GIF89a_mock"),
-                    Path(out),
-                )[1],
+                side_effect=_fake_animate,
             ) as anim_mock:
                 err = io.StringIO()
                 rc = cli_main(
-                    [str(photo), "-o", str(out_gif), "--seed", "42"],
+                    [str(photo), "-o", str(out_mp4), "--fps", "60", "--codec", "h264", "--seed", "42"],
                     stdin=io.StringIO("спокойные волны на озере"),
                     stderr=err,
                 )
             self.assertEqual(rc, 0, err.getvalue())
             anim_mock.assert_called_once()
-            self.assertEqual(out_gif.read_bytes(), b"GIF89a_mock")
+            self.assertEqual(captured_kwargs["fps"], 60)
+            self.assertEqual(captured_kwargs["interpolate"], True)
+            self.assertEqual(captured_kwargs["codec"], "h264")
+            self.assertEqual(out_mp4.read_bytes()[4:8], b"ftyp")
             self.assertIn("Сохранено в файл", err.getvalue())
 
 

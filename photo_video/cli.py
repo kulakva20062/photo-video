@@ -9,7 +9,13 @@ from pathlib import Path
 from typing import TextIO
 
 from .animator import WallpaperAnimator
-from .media import SUPPORTED_GIF_ENCODERS, SUPPORTED_LOOP_MODES, MediaError
+from .media import (
+    DEFAULT_CRF,
+    DEFAULT_VIDEO_CODEC,
+    SUPPORTED_LOOP_MODES,
+    SUPPORTED_VIDEO_CODECS,
+    MediaError,
+)
 from .model import (
     DEFAULT_MODEL_NAME,
     MODEL_REGISTRY,
@@ -23,7 +29,8 @@ def build_parser() -> argparse.ArgumentParser:
         prog="photo-video",
         description=(
             "Автономная утилита для анимирования обоев: на вход фото + промпт, "
-            "на выход плавный зацикленный GIF (Wan 2.2 / Wan 2.1, все модели <= 30 ГБ)."
+            "на выход плавное зацикленное видео MP4 с настраиваемым FPS "
+            "(Wan 2.2 / Wan 2.1, все модели <= 30 ГБ)."
         ),
     )
 
@@ -79,15 +86,42 @@ def build_parser() -> argparse.ArgumentParser:
         "--output",
         default=None,
         metavar="PATH",
-        help="Путь к выходному GIF (по умолчанию <имя_фото>.gif). Укажите '-' для вывода в stdout.",
+        help="Путь к выходному MP4 (по умолчанию <имя_фото>.mp4). Укажите '-' для вывода в stdout.",
     )
     io_group.add_argument(
         "--stdout",
         action="store_true",
-        help="Вывести бинарный GIF в stdout (эквивалент -o -).",
+        help="Вывести бинарный MP4 в stdout (эквивалент -o -).",
     )
 
-    anim_group = parser.add_argument_group("Параметры анимации и качества GIF")
+    anim_group = parser.add_argument_group("Параметры анимации, FPS и качества MP4")
+    anim_group.add_argument(
+        "--fps",
+        type=int,
+        default=None,
+        help=(
+            "Целевой FPS выходного MP4 (например 24, 30, 60, 120, 200; "
+            "по умолчанию нативный FPS модели: 16 или 24). "
+            "При значении выше нативного автоматически включается оптическая интерполяция."
+        ),
+    )
+    anim_group.add_argument(
+        "--no-interpolate",
+        action="store_true",
+        help="Отключить оптическую интерполяцию ffmpeg minterpolate при повышении --fps.",
+    )
+    anim_group.add_argument(
+        "--codec",
+        choices=SUPPORTED_VIDEO_CODECS,
+        default=DEFAULT_VIDEO_CODEC,
+        help=f"Видеокодек MP4: 'h264' (по умолчанию, максимальная совместимость) или 'h265' (HEVC).",
+    )
+    anim_group.add_argument(
+        "--crf",
+        type=int,
+        default=DEFAULT_CRF,
+        help=f"Качество сжатия CRF 0–51 (меньше = выше качество; по умолчанию {DEFAULT_CRF}).",
+    )
     anim_group.add_argument(
         "--width",
         type=int,
@@ -141,39 +175,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Число кадров наложения для режима --loop crossfade.",
     )
     anim_group.add_argument(
-        "--fps",
+        "--video-width",
         type=int,
         default=None,
-        help="Частота кадров выходного GIF (по умолчанию нативная FPS модели: 16 или 24).",
+        help="Ограничить ширину итогового MP4 (с сохранением пропорций).",
     )
     anim_group.add_argument(
-        "--interpolate",
-        action="store_true",
-        help="Включить оптическую интерполяцию кадров ffmpeg minterpolate при повышении --fps.",
-    )
-    anim_group.add_argument(
-        "--gif-width",
+        "--video-height",
         type=int,
         default=None,
-        help="Ограничить ширину итогового GIF (с сохранением пропорций).",
-    )
-    anim_group.add_argument(
-        "--gif-height",
-        type=int,
-        default=None,
-        help="Ограничить высоту итогового GIF (с сохранением пропорций).",
-    )
-    anim_group.add_argument(
-        "--colors",
-        type=int,
-        default=256,
-        help="Количество цветов палитры GIF (2–256, по умолчанию 256 для максимального качества).",
-    )
-    anim_group.add_argument(
-        "--encoder",
-        choices=SUPPORTED_GIF_ENCODERS,
-        default="auto",
-        help="Энкодер GIF: 'auto' (предпочитает ffmpeg 2-pass palette), 'ffmpeg' или 'pillow'.",
+        help="Ограничить высоту итогового MP4 (с сохранением пропорций).",
     )
 
     model_group = parser.add_argument_group("Модель и автономная работа")
@@ -289,7 +300,7 @@ def _resolve_output(args: argparse.Namespace, image_path: Path) -> tuple[bool, P
     if args.output is not None:
         return False, Path(args.output)
 
-    return False, image_path.with_suffix(".gif")
+    return False, image_path.with_suffix(".mp4")
 
 
 def _format_models_list() -> str:
@@ -369,16 +380,16 @@ def main(
             "loop_mode": args.loop_mode,
             "crossfade_frames": args.crossfade_frames,
             "fps": args.fps,
-            "interpolate": args.interpolate,
-            "gif_max_width": args.gif_width,
-            "gif_max_height": args.gif_height,
-            "colors": args.colors,
-            "encoder": args.encoder,
+            "interpolate": not args.no_interpolate,
+            "video_max_width": args.video_width,
+            "video_max_height": args.video_height,
+            "codec": args.codec,
+            "crf": args.crf,
         }
 
         if to_stdout:
             written = animator.animate_to_stdout(image_path, prompt, **common_kwargs)
-            log(f"GIF отправлен в stdout ({written} байт).")
+            log(f"MP4 отправлен в stdout ({written} байт).")
         else:
             assert output_path is not None
             saved = animator.animate_to_file(image_path, prompt, output_path, **common_kwargs)

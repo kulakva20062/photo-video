@@ -15,7 +15,6 @@ venv/
 models/
 
 # Generated sample outputs
-output.gif
-*.gif
+output.mp4
 *.mp4
 *.webm

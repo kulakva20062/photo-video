@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "photo-video"
 version = "0.1.0"
-description = "Autonomous photo-to-GIF wallpaper animator CLI utility powered by Wan 2.2 / Wan 2.1"
+description = "Autonomous photo-to-MP4 wallpaper animator CLI utility powered by Wan 2.2 / Wan 2.1"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [

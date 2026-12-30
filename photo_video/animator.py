@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import gc
+import sys
 from pathlib import Path
 from typing import Any, BinaryIO, TextIO
 
@@ -29,17 +29,23 @@ from .model import (
     DEFAULT_MODEL_NAME,
     ModelError,
     ModelSpec,
+    decode_latents_isolated,
+    encode_image_isolated,
+    encode_latents_isolated,
     encode_prompts_isolated,
     ensure_model,
     get_model_spec,
-    load_video_pipeline,
+    load_scheduler,
+    release_memory,
+    resolve_device,
+    run_denoising_stage_isolated,
 )
 from .prompt import prepare_prompts
 from .upscaler import ensure_upscaler, upscale_frames_realesrgan
 
 
 class WallpaperAnimator:
-    """Autonomous photo-to-MP4 wallpaper animation engine."""
+    """Autonomous photo-to-MP4 wallpaper animation engine with strict per-stage memory isolation."""
 
     def __init__(
         self,
@@ -65,7 +71,6 @@ class WallpaperAnimator:
 
         self._bundle_dir: Path | None = None
         self._upscaler_path: Path | None = None
-        self._pipe: Any = None
         self._resolved_device: str | None = None
 
     @property
@@ -79,6 +84,12 @@ class WallpaperAnimator:
     @property
     def resolved_device(self) -> str | None:
         return self._resolved_device
+
+    def _log_stage(self, message: str) -> None:
+        if self.progress:
+            stream = self.progress_stream if self.progress_stream is not None else sys.stderr
+            stream.write(message + "\n")
+            stream.flush()
 
     def ensure_downloaded(self) -> Path:
         """Ensure the selected model bundle and Real-ESRGAN upscaler exist locally."""
@@ -123,33 +134,6 @@ class WallpaperAnimator:
             )
         return loop_mode
 
-    def _ensure_pipeline_loaded(self) -> tuple[Any, str]:
-        if self._pipe is not None and self._resolved_device is not None:
-            return self._pipe, self._resolved_device
-        bundle = self.ensure_downloaded()
-        pipe, resolved_device = load_video_pipeline(
-            bundle,
-            self.spec,
-            device=self.device,
-            include_text_encoder=False,
-        )
-        self._pipe = pipe
-        self._resolved_device = resolved_device
-        return pipe, resolved_device
-
-    def _release_pipeline(self) -> None:
-        if self._pipe is not None:
-            del self._pipe
-            self._pipe = None
-            gc.collect()
-            try:
-                import torch
-
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-            except ImportError:
-                pass
-
     def animate_frames(
         self,
         image: Image.Image | Path | str,
@@ -167,7 +151,11 @@ class WallpaperAnimator:
         loop_mode: str = "auto",
         crossfade_frames: int | None = None,
     ) -> tuple[list[Image.Image], int]:
-        """Generate animated RGB frames from `image` and `prompt`."""
+        """Generate animated RGB frames from `image` and `prompt` using isolated model stages.
+
+        Only ONE heavy model is loaded into RAM/VRAM at any point in time; memory (Python GC,
+        CUDA cache/IPC, and Linux glibc heap via malloc_trim) is thoroughly cleared between stages.
+        """
         resolved_loop = self._resolve_loop_mode(loop_mode)
         pos_prompt, neg_prompt = prepare_prompts(
             prompt,
@@ -186,6 +174,7 @@ class WallpaperAnimator:
             multiple=self.spec.spatial_multiple,
         )
         prepared_image = prepare_photo_for_model(pil_image, target_w, target_h)
+        last_image = prepared_image if resolved_loop == "native" else None
 
         requested_frames = num_frames if num_frames is not None else self.spec.default_frames
         resolved_frames = normalize_frame_count(requested_frames)
@@ -199,22 +188,8 @@ class WallpaperAnimator:
             raise ValueError(f"guidance_scale должен быть >= 1.0, получено {cfg}")
 
         bundle = self.ensure_downloaded()
-
-        # Stage 1: Isolated text encoding to keep peak system RAM well below 30 GB.
-        self._release_pipeline()
-        prompt_embeds, negative_prompt_embeds = encode_prompts_isolated(
-            bundle,
-            pos_prompt,
-            neg_prompt,
-            device=self.device,
-        )
-
-        # Stage 2: Load GGUF diffusion pipeline and generate video frames.
-        pipe, resolved_device = self._ensure_pipeline_loaded()
-
-        if resolved_device == "cuda":
-            prompt_embeds = prompt_embeds.to(device="cuda")
-            negative_prompt_embeds = negative_prompt_embeds.to(device="cuda")
+        self._resolved_device = resolve_device(self.device)
+        release_memory()
 
         import torch
 
@@ -222,41 +197,176 @@ class WallpaperAnimator:
         if seed is not None:
             generator = torch.Generator(device="cpu").manual_seed(seed)
 
-        call_kwargs: dict[str, Any] = {
-            "image": prepared_image,
-            "prompt": None,
-            "negative_prompt": None,
-            "prompt_embeds": prompt_embeds,
-            "negative_prompt_embeds": negative_prompt_embeds,
-            "height": target_h,
-            "width": target_w,
-            "num_frames": resolved_frames,
-            "num_inference_steps": steps,
-            "guidance_scale": cfg,
-            "generator": generator,
-        }
-        if resolved_loop == "native":
-            call_kwargs["last_image"] = prepared_image
-        if self.spec.boundary_ratio is not None:
-            call_kwargs["guidance_scale_2"] = (
-                guidance_scale
-                if guidance_scale is not None
-                else (self.spec.default_guidance_scale_2 or cfg)
+        # Stage 1: Isolated text encoding (UMT5-XXL, 11.38 GB) -> freed immediately after.
+        self._log_stage(
+            f"Этап 1: Кодирование промпта (UMT5-XXL, {target_w}x{target_h}, {resolved_frames} кадров)..."
+        )
+        prompt_embeds, negative_prompt_embeds = encode_prompts_isolated(
+            bundle,
+            pos_prompt,
+            neg_prompt,
+            device=self._resolved_device,
+        )
+
+        # Stage 2 (optional): Isolated CLIP image encoding (Wan 2.1 FLF2V, 1.26 GB) -> freed immediately.
+        image_embeds: Any = None
+        if self.spec.has_image_encoder:
+            self._log_stage("Этап 2: Кодирование исходного кадра (CLIP-ViT-H)...")
+            image_embeds = encode_image_isolated(
+                bundle,
+                prepared_image,
+                last_image=last_image,
+                device=self._resolved_device,
             )
 
+        # Stage 3: Isolated VAE encode (AutoencoderKLWan) -> freed immediately before diffusion.
+        self._log_stage("Этап 3: Подготовка латентов изображения (VAE encode)...")
+        encoded = encode_latents_isolated(
+            bundle,
+            self.spec,
+            prepared_image,
+            last_image=last_image,
+            height=target_h,
+            width=target_w,
+            num_frames=resolved_frames,
+            generator=generator,
+            device=self._resolved_device,
+        )
+
+        # Prepare lightweight CPU scheduler (preserved seamlessly across MoE HighNoise -> LowNoise).
+        scheduler = load_scheduler(bundle, self.spec, height=target_h, width=target_w)
+        scheduler.set_timesteps(steps, device="cpu")
+        timesteps = list(scheduler.timesteps)
+
+        latents = encoded.latents
+        condition = encoded.condition
+        first_frame_mask = encoded.first_frame_mask
+        latents_mean = encoded.latents_mean
+        latents_std = encoded.latents_std
+        z_dim = encoded.z_dim
+        vae_scale_spatial = encoded.vae_scale_factor_spatial
+        del encoded
+
+        # Stage 4: Isolated diffusion denoising (strictly ONE transformer in memory at a time).
         try:
-            with torch.inference_mode():
-                result = pipe(**call_kwargs)
+            if self.spec.transformer_2_gguf is not None and self.spec.boundary_ratio is not None:
+                boundary_timestep = self.spec.boundary_ratio * scheduler.config.num_train_timesteps
+                high_timesteps = [t for t in timesteps if float(t) >= boundary_timestep]
+                low_timesteps = [t for t in timesteps if float(t) < boundary_timestep]
+                cfg_2 = (
+                    guidance_scale
+                    if guidance_scale is not None
+                    else (self.spec.default_guidance_scale_2 or cfg)
+                )
+
+                if high_timesteps:
+                    self._log_stage(
+                        f"Этап 4A: Генерация HighNoise-эксперт Q8_0 ({len(high_timesteps)}/{len(timesteps)} шагов)..."
+                    )
+                    latents = run_denoising_stage_isolated(
+                        bundle,
+                        self.spec,
+                        transformer_gguf=self.spec.transformer_gguf,
+                        subfolder="transformer",
+                        latents=latents,
+                        condition=condition,
+                        first_frame_mask=first_frame_mask,
+                        prompt_embeds=prompt_embeds,
+                        negative_prompt_embeds=negative_prompt_embeds,
+                        image_embeds=image_embeds,
+                        scheduler=scheduler,
+                        timesteps=high_timesteps,
+                        guidance_scale=cfg,
+                        device=self._resolved_device,
+                        progress=self.progress,
+                        progress_stream=self.progress_stream,
+                        stage_label="HighNoise",
+                        step_offset=0,
+                        total_steps=len(timesteps),
+                    )
+
+                if low_timesteps:
+                    self._log_stage(
+                        f"Этап 4B: Генерация LowNoise-эксперт Q8_0 ({len(low_timesteps)}/{len(timesteps)} шагов)..."
+                    )
+                    latents = run_denoising_stage_isolated(
+                        bundle,
+                        self.spec,
+                        transformer_gguf=self.spec.transformer_2_gguf,
+                        subfolder="transformer_2",
+                        latents=latents,
+                        condition=condition,
+                        first_frame_mask=first_frame_mask,
+                        prompt_embeds=prompt_embeds,
+                        negative_prompt_embeds=negative_prompt_embeds,
+                        image_embeds=image_embeds,
+                        scheduler=scheduler,
+                        timesteps=low_timesteps,
+                        guidance_scale=cfg_2,
+                        device=self._resolved_device,
+                        progress=self.progress,
+                        progress_stream=self.progress_stream,
+                        stage_label="LowNoise",
+                        step_offset=len(high_timesteps),
+                        total_steps=len(timesteps),
+                    )
+            else:
+                self._log_stage(
+                    f"Этап 4: Генерация видео Q8_0 ({len(timesteps)} шагов)..."
+                )
+                latents = run_denoising_stage_isolated(
+                    bundle,
+                    self.spec,
+                    transformer_gguf=self.spec.transformer_gguf,
+                    subfolder="transformer",
+                    latents=latents,
+                    condition=condition,
+                    first_frame_mask=first_frame_mask,
+                    prompt_embeds=prompt_embeds,
+                    negative_prompt_embeds=negative_prompt_embeds,
+                    image_embeds=image_embeds,
+                    scheduler=scheduler,
+                    timesteps=timesteps,
+                    guidance_scale=cfg,
+                    device=self._resolved_device,
+                    progress=self.progress,
+                    progress_stream=self.progress_stream,
+                    stage_label="Denoise",
+                    step_offset=0,
+                    total_steps=len(timesteps),
+                )
+        except ModelError:
+            raise
         except Exception as exc:
             raise ModelError(f"Ошибка генерации анимации: {exc}") from exc
 
-        raw_frames = result.frames[0] if hasattr(result, "frames") else result[0]
+        if self.spec.expand_timesteps:
+            assert first_frame_mask is not None
+            latents = (1.0 - first_frame_mask) * condition + first_frame_mask * latents
+
+        # Free all conditioning tensors and scheduler before VAE decode.
+        del prompt_embeds, negative_prompt_embeds, image_embeds
+        del condition, first_frame_mask, scheduler, timesteps
+        release_memory()
+
+        # Stage 5: Isolated VAE decode -> freed immediately before upscaling.
+        self._log_stage("Этап 5: Декодирование кадров (VAE decode)...")
+        raw_frames = decode_latents_isolated(
+            bundle,
+            latents,
+            latents_mean=latents_mean,
+            latents_std=latents_std,
+            z_dim=z_dim,
+            vae_scale_factor_spatial=vae_scale_spatial,
+            device=self._resolved_device,
+        )
+        del latents
+        release_memory()
+
         frames = normalize_frames(raw_frames)
+        del raw_frames
 
-        # Free diffusion pipeline before neural upscaling to keep peak VRAM/RAM minimal.
-        self._release_pipeline()
-
-        # Upscale back to the original photo's resolution using Real-ESRGAN x4plus.
+        # Stage 6: Built-in Real-ESRGAN x4plus neural upscaling back to the original photo resolution.
         # For pingpong, upscale unique frames first before mirroring (2x faster, exact symmetry).
         # For crossfade/native, loop first so fewer frames are upscaled and seams are sharpened.
         out_w, out_h = pil_image.size
@@ -264,13 +374,14 @@ class WallpaperAnimator:
 
         if resolved_loop == "pingpong":
             if needs_upscale:
+                self._log_stage(f"Этап 6: Нейро-апскейл Real-ESRGAN x4plus до {out_w}x{out_h}...")
                 assert self._upscaler_path is not None
                 frames = upscale_frames_realesrgan(
                     frames,
                     self._upscaler_path,
                     target_width=out_w,
                     target_height=out_h,
-                    device=self.device,
+                    device=self._resolved_device,
                     progress=self.progress,
                     progress_stream=self.progress_stream,
                 )
@@ -286,13 +397,14 @@ class WallpaperAnimator:
                 crossfade_frames=crossfade_frames,
             )
             if needs_upscale:
+                self._log_stage(f"Этап 6: Нейро-апскейл Real-ESRGAN x4plus до {out_w}x{out_h}...")
                 assert self._upscaler_path is not None
                 looped = upscale_frames_realesrgan(
                     looped,
                     self._upscaler_path,
                     target_width=out_w,
                     target_height=out_h,
-                    device=self.device,
+                    device=self._resolved_device,
                     progress=self.progress,
                     progress_stream=self.progress_stream,
                 )

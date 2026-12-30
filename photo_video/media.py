@@ -276,12 +276,6 @@ def encode_mp4_bytes(
 
     width = _make_even(frames[0].width)
     height = _make_even(frames[0].height)
-    raw_rgb = b"".join(
-        frame.convert("RGB").resize((width, height), Image.Resampling.LANCZOS).tobytes()
-        if frame.size != (width, height)
-        else frame.convert("RGB").tobytes()
-        for frame in frames
-    )
 
     vf_filters: list[str] = []
     if target_fps > source_fps and interpolate:
@@ -290,6 +284,8 @@ def encode_mp4_bytes(
         )
     elif target_fps != source_fps:
         vf_filters.append(f"fps={target_fps}")
+    # Convert RGB -> YUV420p using BT.709 matrix for accurate HD/4K wallpaper colors.
+    vf_filters.append("scale=out_color_matrix=bt709")
 
     ffmpeg_codec = "libx264" if codec == "h264" else "libx265"
     cmd: list[str] = [
@@ -307,44 +303,63 @@ def encode_mp4_bytes(
         str(source_fps),
         "-i",
         "pipe:0",
+        "-vf",
+        ",".join(vf_filters),
+        "-c:v",
+        ffmpeg_codec,
+        "-preset",
+        "medium",
+        "-crf",
+        str(crf),
+        "-pix_fmt",
+        "yuv420p",
+        "-colorspace",
+        "bt709",
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "bt709",
+        "-color_range",
+        "tv",
+        "-movflags",
+        "+faststart",
     ]
-    if vf_filters:
-        cmd.extend(["-vf", ",".join(vf_filters)])
-
-    cmd.extend(
-        [
-            "-c:v",
-            ffmpeg_codec,
-            "-preset",
-            "medium",
-            "-crf",
-            str(crf),
-            "-pix_fmt",
-            "yuv420p",
-            "-movflags",
-            "+faststart",
-        ]
-    )
     if codec == "h265":
         cmd.extend(["-tag:v", "hvc1"])
 
     with tempfile.TemporaryDirectory(prefix="photo-video_mp4_") as tmp_dir:
         out_path = Path(tmp_dir) / "out.mp4"
+        err_path = Path(tmp_dir) / "ffmpeg.err"
         cmd.append(str(out_path))
         try:
-            proc = subprocess.run(
-                cmd,
-                input=raw_rgb,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                check=False,
-            )
+            with open(err_path, "wb") as err_fh:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=err_fh,
+                )
+                assert proc.stdin is not None
+                try:
+                    for frame in frames:
+                        rgb_frame = frame.convert("RGB")
+                        if rgb_frame.size != (width, height):
+                            rgb_frame = rgb_frame.resize((width, height), Image.Resampling.LANCZOS)
+                        proc.stdin.write(rgb_frame.tobytes())
+                except BrokenPipeError:
+                    pass
+                finally:
+                    try:
+                        proc.stdin.close()
+                    except OSError:
+                        pass
+                returncode = proc.wait()
         except OSError as exc:
             raise MediaError(f"Не удалось запустить ffmpeg: {exc}") from exc
 
-        if proc.returncode != 0:
-            err = proc.stderr.decode("utf-8", errors="replace").strip()
-            raise MediaError(f"ffmpeg завершился с кодом {proc.returncode}" + (f": {err}" if err else ""))
+        if returncode != 0:
+            err = err_path.read_bytes().decode("utf-8", errors="replace").strip() if err_path.is_file() else ""
+            raise MediaError(f"ffmpeg завершился с кодом {returncode}" + (f": {err}" if err else ""))
 
         data = out_path.read_bytes()
         if len(data) < 12 or data[4:8] != b"ftyp":

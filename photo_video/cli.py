@@ -31,7 +31,7 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Автономная утилита для анимирования обоев: на вход фото + промпт, "
             "на выход плавное зацикленное видео MP4 с настраиваемым FPS "
-            "(Wan 2.2 / Wan 2.1, все модели <= 30 ГБ)."
+            "(Wan 2.2 / Wan 2.1 Q8_0, до 30 ГБ на каждую стадию с полной очисткой памяти между этапами)."
         ),
     )
 
@@ -145,7 +145,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--steps",
         type=int,
         default=None,
-        help="Количество шагов диффузии (по умолчанию 30; больше = выше качество).",
+        help="Количество шагов диффузии (по умолчанию 40; больше = выше качество).",
     )
     anim_group.add_argument(
         "--guidance",
@@ -193,7 +193,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--model",
         choices=tuple(MODEL_REGISTRY.keys()),
         default=DEFAULT_MODEL_NAME,
-        help=f"Модель генерации (по умолчанию {DEFAULT_MODEL_NAME}, все модели <= 30 ГБ).",
+        help=(
+            f"Модель генерации (по умолчанию {DEFAULT_MODEL_NAME}; "
+            "каждая модель/стадия <= 30 ГБ с полной очисткой памяти между стадиями)."
+        ),
     )
     model_group.add_argument(
         "--list-models",
@@ -305,12 +308,15 @@ def _resolve_output(args: argparse.Namespace, image_path: Path) -> tuple[bool, P
 
 
 def _format_models_list() -> str:
-    lines = ["Доступные модели (автономная установка в ./models, бюджет <= 30 ГБ):"]
+    lines = [
+        "Доступные модели (автономная установка в ./models, <= 30 ГБ на каждую стадию, очистка памяти между этапами):"
+    ]
     for spec in MODEL_REGISTRY.values():
         default_mark = " [по умолчанию]" if spec.name == DEFAULT_MODEL_NAME else ""
         lines.append(
-            f"  - {spec.name}{default_mark}: {spec.title} (~{spec.total_size_gb:.2f} ГБ, "
-            f"{spec.native_fps} fps, цикл по умолчанию: {spec.default_loop_mode})"
+            f"  - {spec.name}{default_mark}: {spec.title} "
+            f"(макс. стадия: {spec.max_component_size_gb:.2f} ГБ, всего на диске: ~{spec.total_size_gb:.2f} ГБ, "
+            f"{spec.native_fps} fps, цикл: {spec.default_loop_mode})"
         )
         lines.append(f"      {spec.description}")
     return "\n".join(lines)

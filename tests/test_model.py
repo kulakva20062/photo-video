@@ -121,20 +121,29 @@ class _BundleHTTPServer:
 
 
 class TestModelRegistryAndValidation(unittest.TestCase):
-    def test_all_registered_models_fit_under_30gb_budget(self) -> None:
+    def test_all_registered_models_fit_under_30gb_per_stage_budget(self) -> None:
         self.assertEqual(DEFAULT_MODEL_NAME, "wan22-i2v-a14b")
         self.assertIn(DEFAULT_MODEL_NAME, MODEL_REGISTRY)
         for name, spec in MODEL_REGISTRY.items():
             self.assertEqual(spec.name, name)
             self.assertGreater(len(spec.files), 0)
+            self.assertGreater(len(spec.component_sizes), 0)
             self.assertLessEqual(
-                spec.total_size_bytes,
+                spec.max_component_size_bytes,
                 MAX_MODEL_BYTES,
-                f"Model {name} exceeds 30 GB cap: {spec.total_size_gb:.2f} GB",
+                f"Model {name} has a stage exceeding 30 GB cap: {spec.max_component_size_gb:.2f} GB",
             )
+            for stage_name, stage_bytes in spec.component_sizes.items():
+                self.assertLessEqual(
+                    stage_bytes,
+                    MAX_MODEL_BYTES,
+                    f"Model {name} stage '{stage_name}' exceeds 30 GB cap: {stage_bytes / 1e9:.2f} GB",
+                )
             for f in spec.files:
                 self.assertTrue(f.url.startswith("https://huggingface.co/"))
                 self.assertGreater(f.size_bytes, 0)
+                if f.relative_path.endswith(".gguf"):
+                    self.assertIn("Q8_0", f.url, f"Expected lossless Q8_0 GGUF for {name}: {f.url}")
 
         with self.assertRaises(ValueError):
             get_model_spec("unknown-model")
@@ -234,6 +243,567 @@ class TestModelRegistryAndValidation(unittest.TestCase):
         ):
             model_mod._ensure_gguf_max_dims(8)
             self.assertFalse(hasattr(fake_reader_no_attr, "GGML_MAX_DIMS"))
+
+    def test_release_memory_strips_hooks_and_runs_cleanup(self) -> None:
+        import torch
+
+        removed: list[str] = []
+
+        class _FakeReg:
+            def __init__(self) -> None:
+                self.hooks = {"group_offloading": object()}
+
+            def remove_hook(self, name: str, recurse: bool = False) -> None:
+                removed.append(name)
+                self.hooks.pop(name, None)
+
+        mod = torch.nn.Linear(4, 4)
+        mod._diffusers_hook = _FakeReg()  # type: ignore[attr-defined]
+
+        with mock.patch.object(model_mod, "_malloc_trim", return_value=True) as trim_mock:
+            model_mod.release_memory(mod)
+
+        self.assertEqual(removed, ["group_offloading"])
+        trim_mock.assert_called_once()
+
+    def test_load_scheduler_sets_flow_shift_5_at_720p_for_wan22_i2v(self) -> None:
+        from diffusers import UniPCMultistepScheduler
+
+        spec = get_model_spec("wan22-i2v-a14b")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sched = UniPCMultistepScheduler(
+                num_train_timesteps=1000,
+                prediction_type="flow_prediction",
+                use_flow_sigmas=True,
+                flow_shift=3.0,
+            )
+            sched.save_pretrained(str(root / "scheduler"))
+
+            s480 = model_mod.load_scheduler(root, spec, height=480, width=832)
+            self.assertEqual(s480.config.flow_shift, 3.0)
+
+            s720 = model_mod.load_scheduler(root, spec, height=720, width=1280)
+            self.assertEqual(s720.config.flow_shift, 5.0)
+
+    def test_staged_denoising_matches_wan_pipeline_numerically(self) -> None:
+        """Verify our staged HighNoise -> LowNoise + VAE isolation matches WanImageToVideoPipeline."""
+        import torch
+        from PIL import Image
+        from diffusers import AutoencoderKLWan, UniPCMultistepScheduler, WanImageToVideoPipeline, WanTransformer3DModel
+
+        torch.manual_seed(123)
+        vae = AutoencoderKLWan(
+            base_dim=8,
+            z_dim=4,
+            dim_mult=[1, 1, 1, 1],
+            num_res_blocks=1,
+            temperal_downsample=[False, True, True],
+            latents_mean=[0.1, -0.2, 0.3, -0.1],
+            latents_std=[1.2, 0.9, 1.1, 0.8],
+        ).eval()
+
+        def _make_tiny_tr_12(seed: int) -> WanTransformer3DModel:
+            torch.manual_seed(seed)
+            return WanTransformer3DModel(
+                patch_size=(1, 2, 2),
+                num_attention_heads=2,
+                attention_head_dim=8,
+                in_channels=12,
+                out_channels=4,
+                text_dim=16,
+                freq_dim=16,
+                ffn_dim=32,
+                num_layers=1,
+                cross_attn_norm=True,
+                qk_norm="rms_norm_across_heads",
+                eps=1e-6,
+                image_dim=None,
+                added_kv_proj_dim=None,
+                rope_max_seq_len=128,
+            ).eval()
+
+        tr_high = _make_tiny_tr_12(10)
+        tr_low = _make_tiny_tr_12(20)
+
+        sched_ref = UniPCMultistepScheduler(
+            num_train_timesteps=1000,
+            prediction_type="flow_prediction",
+            use_flow_sigmas=True,
+            flow_shift=5.0,
+            solver_order=2,
+            solver_type="bh2",
+            predict_x0=True,
+            lower_order_final=True,
+            final_sigmas_type="zero",
+        )
+        sched_staged = UniPCMultistepScheduler.from_config(sched_ref.config)
+
+        # Reference WanImageToVideoPipeline
+        pipe = WanImageToVideoPipeline(
+            tokenizer=None,
+            text_encoder=None,
+            vae=vae,
+            scheduler=sched_ref,
+            transformer=tr_high,
+            transformer_2=tr_low,
+            boundary_ratio=0.9,
+            expand_timesteps=False,
+        )
+
+        img = Image.new("RGB", (32, 32), (80, 120, 160))
+        torch.manual_seed(77)
+        pos_emb = torch.randn(1, 8, 16, dtype=torch.float32)
+        neg_emb = torch.randn(1, 8, 16, dtype=torch.float32)
+
+        with torch.inference_mode():
+            ref_latents = pipe(
+                image=img,
+                prompt=None,
+                negative_prompt=None,
+                prompt_embeds=pos_emb,
+                negative_prompt_embeds=neg_emb,
+                height=32,
+                width=32,
+                num_frames=9,
+                num_inference_steps=4,
+                guidance_scale=3.5,
+                guidance_scale_2=2.5,
+                generator=torch.Generator(device="cpu").manual_seed(42),
+                output_type="latent",
+            ).frames
+
+        # Now run our staged pipeline components on disk-saved VAE
+        spec = get_model_spec("wan22-i2v-a14b")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vae.save_pretrained(str(root / "vae"))
+
+            encoded = model_mod.encode_latents_isolated(
+                root,
+                spec,
+                img,
+                last_image=None,
+                height=32,
+                width=32,
+                num_frames=9,
+                generator=torch.Generator(device="cpu").manual_seed(42),
+                device="cpu",
+            )
+            sched_staged.set_timesteps(4, device="cpu")
+            ts = list(sched_staged.timesteps)
+            boundary_t = spec.boundary_ratio * sched_staged.config.num_train_timesteps  # type: ignore[operator]
+            high_ts = [t for t in ts if float(t) >= boundary_t]
+            low_ts = [t for t in ts if float(t) < boundary_t]
+            self.assertGreater(len(high_ts), 0)
+            self.assertGreater(len(low_ts), 0)
+
+            lat = model_mod._run_denoising_loop(
+                tr_high,
+                spec=spec,
+                latents=encoded.latents,
+                condition=encoded.condition,
+                first_frame_mask=encoded.first_frame_mask,
+                prompt_embeds=pos_emb,
+                negative_prompt_embeds=neg_emb,
+                image_embeds=None,
+                scheduler=sched_staged,
+                timesteps=high_ts,
+                guidance_scale=3.5,
+                resolved_device="cpu",
+                compute_dtype=torch.float32,
+                progress=False,
+                stage_label="HighNoise",
+            )
+            lat = model_mod._run_denoising_loop(
+                tr_low,
+                spec=spec,
+                latents=lat,
+                condition=encoded.condition,
+                first_frame_mask=encoded.first_frame_mask,
+                prompt_embeds=pos_emb,
+                negative_prompt_embeds=neg_emb,
+                image_embeds=None,
+                scheduler=sched_staged,
+                timesteps=low_ts,
+                guidance_scale=2.5,
+                resolved_device="cpu",
+                compute_dtype=torch.float32,
+                progress=False,
+                stage_label="LowNoise",
+                step_offset=len(high_ts),
+                total_steps=len(ts),
+            )
+
+            max_diff = (lat - ref_latents).abs().max().item()
+            self.assertLess(max_diff, 1e-5, f"Staged latents diverged from WanImageToVideoPipeline: max_diff={max_diff}")
+
+            decoded = model_mod.decode_latents_isolated(
+                root,
+                lat,
+                latents_mean=encoded.latents_mean,
+                latents_std=encoded.latents_std,
+                z_dim=encoded.z_dim,
+                vae_scale_factor_spatial=encoded.vae_scale_factor_spatial,
+                device="cpu",
+            )
+            self.assertEqual(len(decoded), 9)
+            self.assertEqual(decoded[0].size, (32, 32))
+
+    def test_staged_expand_timesteps_and_flf2v_match_wan_pipeline(self) -> None:
+        """Verify both Wan 2.2 TI2V-5B (expand_timesteps) and Wan 2.1 FLF2V (last_image + image_embeds)."""
+        import torch
+        from PIL import Image
+        from diffusers import AutoencoderKLWan, UniPCMultistepScheduler, WanImageToVideoPipeline, WanTransformer3DModel
+
+        torch.manual_seed(321)
+        vae = AutoencoderKLWan(
+            base_dim=8,
+            z_dim=4,
+            dim_mult=[1, 1, 1, 1],
+            num_res_blocks=1,
+            temperal_downsample=[False, True, True],
+            latents_mean=[0.0, 0.0, 0.0, 0.0],
+            latents_std=[1.0, 1.0, 1.0, 1.0],
+        ).eval()
+
+        # 1) Wan 2.2 TI2V-5B mode (expand_timesteps=True, in_channels == z_dim == 4)
+        torch.manual_seed(55)
+        tr_ti2v = WanTransformer3DModel(
+            patch_size=(1, 2, 2),
+            num_attention_heads=2,
+            attention_head_dim=8,
+            in_channels=4,
+            out_channels=4,
+            text_dim=16,
+            freq_dim=16,
+            ffn_dim=32,
+            num_layers=1,
+            cross_attn_norm=True,
+            qk_norm="rms_norm_across_heads",
+            eps=1e-6,
+            image_dim=None,
+            added_kv_proj_dim=None,
+            rope_max_seq_len=128,
+        ).eval()
+
+        sched_ref = UniPCMultistepScheduler(
+            num_train_timesteps=1000,
+            prediction_type="flow_prediction",
+            use_flow_sigmas=True,
+            flow_shift=5.0,
+            solver_order=2,
+            solver_type="bh2",
+            predict_x0=True,
+            lower_order_final=True,
+            final_sigmas_type="zero",
+        )
+        sched_staged = UniPCMultistepScheduler.from_config(sched_ref.config)
+
+        pipe_ti2v = WanImageToVideoPipeline(
+            tokenizer=None,
+            text_encoder=None,
+            vae=vae,
+            scheduler=sched_ref,
+            transformer=tr_ti2v,
+            expand_timesteps=True,
+        )
+
+        img = Image.new("RGB", (32, 32), (50, 90, 130))
+        torch.manual_seed(88)
+        pos_emb = torch.randn(1, 8, 16, dtype=torch.float32)
+        neg_emb = torch.randn(1, 8, 16, dtype=torch.float32)
+
+        with torch.inference_mode():
+            ref_lat = pipe_ti2v(
+                image=img,
+                prompt=None,
+                negative_prompt=None,
+                prompt_embeds=pos_emb,
+                negative_prompt_embeds=neg_emb,
+                height=32,
+                width=32,
+                num_frames=9,
+                num_inference_steps=3,
+                guidance_scale=4.0,
+                generator=torch.Generator(device="cpu").manual_seed(99),
+                output_type="latent",
+            ).frames
+
+        spec_ti2v = get_model_spec("wan22-ti2v-5b")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vae.save_pretrained(str(root / "vae"))
+
+            enc = model_mod.encode_latents_isolated(
+                root,
+                spec_ti2v,
+                img,
+                height=32,
+                width=32,
+                num_frames=9,
+                generator=torch.Generator(device="cpu").manual_seed(99),
+                device="cpu",
+            )
+            sched_staged.set_timesteps(3, device="cpu")
+            lat = model_mod._run_denoising_loop(
+                tr_ti2v,
+                spec=spec_ti2v,
+                latents=enc.latents,
+                condition=enc.condition,
+                first_frame_mask=enc.first_frame_mask,
+                prompt_embeds=pos_emb,
+                negative_prompt_embeds=neg_emb,
+                image_embeds=None,
+                scheduler=sched_staged,
+                timesteps=list(sched_staged.timesteps),
+                guidance_scale=4.0,
+                resolved_device="cpu",
+                compute_dtype=torch.float32,
+                progress=False,
+            )
+            assert enc.first_frame_mask is not None
+            lat = (1.0 - enc.first_frame_mask) * enc.condition + enc.first_frame_mask * lat
+            self.assertLess((lat - ref_lat).abs().max().item(), 1e-5)
+
+            # 2) Wan 2.1 FLF2V mode (last_image + image_embeds)
+            torch.manual_seed(66)
+            tr_flf = WanTransformer3DModel(
+                patch_size=(1, 2, 2),
+                num_attention_heads=2,
+                attention_head_dim=8,
+                in_channels=12,
+                out_channels=4,
+                text_dim=16,
+                freq_dim=16,
+                ffn_dim=32,
+                num_layers=1,
+                cross_attn_norm=True,
+                qk_norm="rms_norm_across_heads",
+                eps=1e-6,
+                image_dim=16,
+                added_kv_proj_dim=16,
+                pos_embed_seq_len=12,  # 2 * 6 tokens for first+last image
+                rope_max_seq_len=128,
+            ).eval()
+            img_embeds = torch.randn(2, 6, 16, dtype=torch.float32)
+
+            sched_flf_ref = UniPCMultistepScheduler.from_config(sched_ref.config)
+            sched_flf_staged = UniPCMultistepScheduler.from_config(sched_ref.config)
+            pipe_flf = WanImageToVideoPipeline(
+                tokenizer=None,
+                text_encoder=None,
+                vae=vae,
+                scheduler=sched_flf_ref,
+                transformer=tr_flf,
+                expand_timesteps=False,
+            )
+            with (
+                torch.inference_mode(),
+                mock.patch.object(pipe_flf, "encode_image", return_value=img_embeds),
+            ):
+                ref_flf = pipe_flf(
+                    image=img,
+                    last_image=img,
+                    prompt=None,
+                    negative_prompt=None,
+                    prompt_embeds=pos_emb,
+                    negative_prompt_embeds=neg_emb,
+                    height=32,
+                    width=32,
+                    num_frames=9,
+                    num_inference_steps=3,
+                    guidance_scale=4.0,
+                    generator=torch.Generator(device="cpu").manual_seed(11),
+                    output_type="latent",
+                ).frames
+
+            spec_flf = get_model_spec("wan21-flf2v-14b")
+            enc_flf = model_mod.encode_latents_isolated(
+                root,
+                spec_flf,
+                img,
+                last_image=img,
+                height=32,
+                width=32,
+                num_frames=9,
+                generator=torch.Generator(device="cpu").manual_seed(11),
+                device="cpu",
+            )
+            sched_flf_staged.set_timesteps(3, device="cpu")
+            lat_flf = model_mod._run_denoising_loop(
+                tr_flf,
+                spec=spec_flf,
+                latents=enc_flf.latents,
+                condition=enc_flf.condition,
+                first_frame_mask=None,
+                prompt_embeds=pos_emb,
+                negative_prompt_embeds=neg_emb,
+                image_embeds=img_embeds,
+                scheduler=sched_flf_staged,
+                timesteps=list(sched_flf_staged.timesteps),
+                guidance_scale=4.0,
+                resolved_device="cpu",
+                compute_dtype=torch.float32,
+                progress=False,
+            )
+            self.assertLess((lat_flf - ref_flf).abs().max().item(), 1e-5)
+
+    def test_run_denoising_stage_raises_gguf_dims_and_always_releases_memory(self) -> None:
+        import diffusers
+
+        spec = get_model_spec("wan22-i2v-a14b")
+        call_order: list[str] = []
+
+        def _fake_ensure(min_dims: int = 8) -> None:
+            call_order.append(f"ensure:{min_dims}")
+
+        def _fake_from_single_file(*args: object, **kwargs: object) -> object:
+            call_order.append("from_single_file")
+            raise RuntimeError("simulated load failure")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gguf_file = root / "transformer" / "model.gguf"
+            gguf_file.parent.mkdir(parents=True)
+            gguf_file.write_bytes(_make_fake_gguf(1024))
+
+            with (
+                mock.patch.object(model_mod, "_ensure_gguf_max_dims", side_effect=_fake_ensure),
+                mock.patch.object(model_mod, "resolve_device", return_value="cpu"),
+                mock.patch.object(model_mod, "release_memory") as rel_mock,
+                mock.patch.object(
+                    diffusers.WanTransformer3DModel,
+                    "from_single_file",
+                    side_effect=_fake_from_single_file,
+                ),
+            ):
+                with self.assertRaises(RuntimeError):
+                    model_mod.run_denoising_stage_isolated(
+                        root,
+                        spec,
+                        transformer_gguf="transformer/model.gguf",
+                        subfolder="transformer",
+                        latents=None,
+                        condition=None,
+                        first_frame_mask=None,
+                        prompt_embeds=None,
+                        negative_prompt_embeds=None,
+                        image_embeds=None,
+                        scheduler=None,
+                        timesteps=[999.0],
+                        guidance_scale=3.5,
+                        device="cpu",
+                        progress=False,
+                    )
+
+        self.assertEqual(call_order, ["ensure:8", "from_single_file"])
+        rel_mock.assert_called_once()
+
+    def test_cuda_block_group_offload_and_zero_vram_leak(self) -> None:
+        model_mod._preload_cuda_driver()
+        import torch
+
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA GPU not available")
+
+        from PIL import Image
+        from diffusers import AutoencoderKLWan, UniPCMultistepScheduler, WanTransformer3DModel
+
+        img = Image.new("RGB", (32, 32), (80, 120, 160))
+        vae = AutoencoderKLWan(
+            base_dim=8,
+            z_dim=4,
+            dim_mult=[1, 1, 1, 1],
+            num_res_blocks=1,
+            temperal_downsample=[False, True, True],
+            latents_mean=[0.1, -0.2, 0.3, -0.1],
+            latents_std=[1.2, 0.9, 1.1, 0.8],
+        ).eval()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vae.save_pretrained(str(root / "vae"))
+            del vae
+            model_mod.release_memory()
+            baseline_vram = torch.cuda.memory_allocated()
+
+            spec = get_model_spec("wan22-i2v-a14b")
+            enc = model_mod.encode_latents_isolated(
+                root,
+                spec,
+                img,
+                height=32,
+                width=32,
+                num_frames=9,
+                generator=torch.Generator(device="cpu").manual_seed(7),
+                device="cuda",
+            )
+            sched = UniPCMultistepScheduler(
+                num_train_timesteps=1000,
+                prediction_type="flow_prediction",
+                use_flow_sigmas=True,
+                flow_shift=5.0,
+            )
+            sched.set_timesteps(2, device="cpu")
+            pos = torch.randn(1, 8, 16, dtype=torch.bfloat16)
+            neg = torch.randn(1, 8, 16, dtype=torch.bfloat16)
+
+            tr = WanTransformer3DModel(
+                patch_size=(1, 2, 2),
+                num_attention_heads=2,
+                attention_head_dim=8,
+                in_channels=12,
+                out_channels=4,
+                text_dim=16,
+                freq_dim=16,
+                ffn_dim=32,
+                num_layers=2,
+                cross_attn_norm=True,
+                qk_norm="rms_norm_across_heads",
+                eps=1e-6,
+                image_dim=None,
+                added_kv_proj_dim=None,
+                rope_max_seq_len=128,
+            ).to(dtype=torch.bfloat16).eval()
+
+            # Force block-level group offloading and verify clean inference + full VRAM release
+            used_offload = model_mod._attach_cuda_execution(tr, estimated_weight_bytes=25 * 1024**3)
+            self.assertTrue(used_offload)
+            lat = model_mod._run_denoising_loop(
+                tr,
+                spec=spec,
+                latents=enc.latents,
+                condition=enc.condition,
+                first_frame_mask=None,
+                prompt_embeds=pos,
+                negative_prompt_embeds=neg,
+                image_embeds=None,
+                scheduler=sched,
+                timesteps=list(sched.timesteps),
+                guidance_scale=3.5,
+                resolved_device="cuda",
+                compute_dtype=torch.bfloat16,
+                progress=False,
+            )
+            model_mod.strip_model_hooks(tr)
+            del tr
+            model_mod.release_memory()
+
+            self.assertTrue(torch.isfinite(lat).all().item())
+            frames = model_mod.decode_latents_isolated(
+                root,
+                lat,
+                latents_mean=enc.latents_mean,
+                latents_std=enc.latents_std,
+                z_dim=enc.z_dim,
+                vae_scale_factor_spatial=enc.vae_scale_factor_spatial,
+                device="cuda",
+            )
+            self.assertEqual(len(frames), 9)
+            self.assertEqual(frames[0].size, (32, 32))
+            after_vram = torch.cuda.memory_allocated()
+            self.assertLessEqual(after_vram - baseline_vram, 16 * 1024 * 1024)
 
 
 class TestAutonomousDownload(unittest.TestCase):

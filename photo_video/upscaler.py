@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import gc
 import math
 import sys
 from collections.abc import Sequence
@@ -21,6 +20,7 @@ from .model import (
     _preload_cuda_driver,
     download_file,
     get_default_model_dir,
+    release_memory,
     resolve_device,
     validate_model_file,
 )
@@ -137,7 +137,7 @@ def _upscale_tensor_tiled(
     *,
     scale: int = 4,
     tile_size: int = 512,
-    tile_pad: int = 16,
+    tile_pad: int = 32,
 ) -> torch.Tensor:
     """Run 4x RRDBNet with overlapping tiles to bound VRAM usage and avoid tile seams."""
     batch, channel, height, width = img_tensor.shape
@@ -192,7 +192,7 @@ def upscale_frames_realesrgan(
     target_height: int,
     device: str = "auto",
     tile_size: int = 512,
-    tile_pad: int = 16,
+    tile_pad: int = 32,
     progress: bool = False,
     progress_stream: TextIO | None = None,
 ) -> list[Image.Image]:
@@ -216,28 +216,30 @@ def upscale_frames_realesrgan(
     if not path.is_file():
         raise ModelNotFoundError(f"Файл весов апскейлера не найден: {path}")
 
+    model: RRDBNet | None = None
     try:
-        ckpt: Any = torch.load(str(path), map_location="cpu", weights_only=True)
-    except Exception as exc:
-        raise ModelError(f"Не удалось загрузить веса апскейлера '{path}': {exc}") from exc
+        try:
+            ckpt: Any = torch.load(str(path), map_location="cpu", weights_only=True)
+        except Exception as exc:
+            raise ModelError(f"Не удалось загрузить веса апскейлера '{path}': {exc}") from exc
 
-    state_dict = ckpt.get("params_ema", ckpt.get("params", ckpt)) if isinstance(ckpt, dict) else ckpt
-    model = RRDBNet()
-    try:
-        model.load_state_dict(state_dict, strict=True)
-    except Exception as exc:
-        raise ModelError(f"Некорректная структура весов Real-ESRGAN '{path}': {exc}") from exc
+        state_dict = ckpt.get("params_ema", ckpt.get("params", ckpt)) if isinstance(ckpt, dict) else ckpt
+        model = RRDBNet()
+        try:
+            model.load_state_dict(state_dict, strict=True)
+        except Exception as exc:
+            raise ModelError(f"Некорректная структура весов Real-ESRGAN '{path}': {exc}") from exc
+        del ckpt, state_dict
 
-    use_fp16 = resolved_device == "cuda"
-    dtype = torch.float16 if use_fp16 else torch.float32
-    model.eval()
-    model.to(device=resolved_device, dtype=dtype)
+        use_fp16 = resolved_device == "cuda"
+        dtype = torch.float16 if use_fp16 else torch.float32
+        model.eval()
+        model.to(device=resolved_device, dtype=dtype)
 
-    out_stream = progress_stream if progress_stream is not None else sys.stderr
-    total = len(frames)
-    upscaled: list[Image.Image] = []
+        out_stream = progress_stream if progress_stream is not None else sys.stderr
+        total = len(frames)
+        upscaled: list[Image.Image] = []
 
-    try:
         with torch.inference_mode():
             for idx, frame in enumerate(frames, start=1):
                 arr = np.asarray(frame.convert("RGB"), dtype=np.float32) / 255.0
@@ -254,7 +256,9 @@ def upscale_frames_realesrgan(
                     .cpu()
                     .numpy()
                 )
+                del tensor, sr
                 sr_img = Image.fromarray(sr_np, mode="RGB")
+                del sr_np
                 if sr_img.size != (out_w, out_h):
                     sr_img = sr_img.resize((out_w, out_h), Image.Resampling.LANCZOS)
                 upscaled.append(sr_img)
@@ -266,8 +270,6 @@ def upscale_frames_realesrgan(
             out_stream.flush()
     finally:
         del model
-        gc.collect()
-        if resolved_device == "cuda":
-            torch.cuda.empty_cache()
+        release_memory()
 
     return upscaled

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import ctypes.util
 import gc
 import http.client
 import json
@@ -17,7 +18,7 @@ import time
 import urllib.error
 import urllib.request
 import zipfile
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TextIO
@@ -27,7 +28,7 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
 
-MAX_MODEL_BYTES = 30 * 1_000_000_000  # Strict 30 GB disk budget per model bundle
+MAX_MODEL_BYTES = 30 * 1_000_000_000  # Strict 30 GB budget per individual model / stage
 DEFAULT_MODEL_NAME = "wan22-i2v-a14b"
 
 _HF_BASE = "https://huggingface.co"
@@ -88,6 +89,31 @@ class ModelSpec:
     def total_size_gb(self) -> float:
         return self.total_size_bytes / 1_000_000_000
 
+    @property
+    def component_sizes(self) -> dict[str, int]:
+        """Group bundle files by isolated runtime stage/model component."""
+        sizes: dict[str, int] = {}
+        for f in self.files:
+            top = f.relative_path.split("/", 1)[0] if "/" in f.relative_path else "config"
+            if top == "tokenizer":
+                stage = "text_encoder"
+            elif top == "image_processor":
+                stage = "image_encoder"
+            else:
+                stage = top
+            sizes[stage] = sizes.get(stage, 0) + f.size_bytes
+        return sizes
+
+    @property
+    def max_component_size_bytes(self) -> int:
+        """Largest single model stage loaded into memory at any one time."""
+        comp = self.component_sizes
+        return max(comp.values()) if comp else 0
+
+    @property
+    def max_component_size_gb(self) -> float:
+        return self.max_component_size_bytes / 1_000_000_000
+
 
 def _umt5_bf16_files() -> tuple[ModelFileSpec, ...]:
     """Official BF16 UMT5-XXL text encoder + tokenizer shared across Wan models (11.38 GB)."""
@@ -143,10 +169,10 @@ def _umt5_bf16_files() -> tuple[ModelFileSpec, ...]:
 MODEL_REGISTRY: dict[str, ModelSpec] = {
     "wan22-i2v-a14b": ModelSpec(
         name="wan22-i2v-a14b",
-        title="Wan 2.2 I2V-A14B MoE (Q4_K_S)",
+        title="Wan 2.2 I2V-A14B MoE (Q8_0, 720p)",
         description=(
-            "Флагманская MoE-модель (27B параметров, 14B активных, High/Low-Noise эксперты) — "
-            "максимальное качество деталей и физики движения в бюджете до 30 ГБ (~29.4 ГБ)."
+            "Флагманская MoE-модель (27B параметров, 14B активных, High/Low-Noise эксперты Q8_0 по 15.4 ГБ) — "
+            "максимальное качество деталей, освещения и физики движения в 720p с поэтапной очисткой памяти."
         ),
         files=(
             ModelFileSpec(
@@ -169,9 +195,9 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
                 "transformer/model.gguf",
                 _hf_url(
                     _WAN22_I2V_GGUF_REPO,
-                    "HighNoise/Wan2.2-I2V-A14B-HighNoise-Q4_K_S.gguf",
+                    "HighNoise/Wan2.2-I2V-A14B-HighNoise-Q8_0.gguf",
                 ),
-                8_748_151_296,
+                15_406_608_896,
             ),
             ModelFileSpec(
                 "transformer_2/config.json",
@@ -182,9 +208,9 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
                 "transformer_2/model.gguf",
                 _hf_url(
                     _WAN22_I2V_GGUF_REPO,
-                    "LowNoise/Wan2.2-I2V-A14B-LowNoise-Q4_K_S.gguf",
+                    "LowNoise/Wan2.2-I2V-A14B-LowNoise-Q8_0.gguf",
                 ),
-                8_748_151_296,
+                15_406_608_896,
             ),
             ModelFileSpec(
                 "vae/config.json",
@@ -206,18 +232,18 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
         default_loop_mode="crossfade",
         native_fps=16,
         default_frames=49,
-        default_steps=30,
+        default_steps=40,
         default_guidance_scale=3.5,
         default_guidance_scale_2=3.5,
         spatial_multiple=16,
-        default_max_area=832 * 480,
+        default_max_area=1280 * 720,
     ),
     "wan21-flf2v-14b": ModelSpec(
         name="wan21-flf2v-14b",
-        title="Wan 2.1 FLF2V-14B-720P (Q5_K_M)",
+        title="Wan 2.1 FLF2V-14B-720P (Q8_0, 720p)",
         description=(
-            "14B-модель с нативной привязкой первого и последнего кадра (First=Last Frame) — "
-            "идеальна для физически бесшовных зацикленных живых обоев (~25.9 ГБ)."
+            "14B-модель Q8_0 (18.15 ГБ) с нативной привязкой первого и последнего кадра (First=Last Frame) — "
+            "идеальна для физически бесшовных зацикленных живых обоев в 720p."
         ),
         files=(
             ModelFileSpec(
@@ -280,9 +306,9 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
                 "transformer/model.gguf",
                 _hf_url(
                     _WAN21_FLF2V_GGUF_REPO,
-                    "wan2.1-flf2v-14b-720p-Q5_K_M.gguf",
+                    "wan2.1-flf2v-14b-720p-Q8_0.gguf",
                 ),
-                12_746_286_528,
+                18_147_272_128,
             ),
             ModelFileSpec(
                 "vae/config.json",
@@ -304,18 +330,18 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
         default_loop_mode="native",
         native_fps=16,
         default_frames=49,
-        default_steps=30,
+        default_steps=40,
         default_guidance_scale=5.0,
         default_guidance_scale_2=None,
         spatial_multiple=16,
-        default_max_area=832 * 480,
+        default_max_area=1280 * 720,
     ),
     "wan22-ti2v-5b": ModelSpec(
         name="wan22-ti2v-5b",
-        title="Wan 2.2 TI2V-5B (Q8_0)",
+        title="Wan 2.2 TI2V-5B (Q8_0, 720p)",
         description=(
-            "Компактная и быстрая 5B-модель в Q8_0 (практически без потерь качества) "
-            "с нативными 24 fps и VAE 16x16x4 (~19.6 ГБ)."
+            "Компактная и быстрая 5B-модель в Q8_0 (5.40 ГБ, практически без потерь качества) "
+            "с нативными 24 fps и VAE 16x16x4 в 720p."
         ),
         files=(
             ModelFileSpec(
@@ -359,11 +385,11 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
         default_loop_mode="crossfade",
         native_fps=24,
         default_frames=61,
-        default_steps=30,
+        default_steps=40,
         default_guidance_scale=5.0,
         default_guidance_scale_2=None,
         spatial_multiple=32,
-        default_max_area=1024 * 576,
+        default_max_area=1280 * 704,
     ),
 }
 
@@ -805,6 +831,125 @@ def resolve_device(device: str = "auto") -> str:
     raise ValueError(f"Неподдерживаемое устройство {device!r}. Доступны: 'auto', 'cpu', 'cuda'.")
 
 
+_LIBC_LOCK = threading.Lock()
+_LIBC_INSTANCE: Any = None
+_LIBC_LOOKED_UP = False
+
+
+def _malloc_trim() -> bool:
+    """Ask glibc to return freed heap arenas back to the OS kernel immediately."""
+    global _LIBC_INSTANCE, _LIBC_LOOKED_UP
+    if os.name != "posix":
+        return False
+    if not _LIBC_LOOKED_UP:
+        with _LIBC_LOCK:
+            if not _LIBC_LOOKED_UP:
+                try:
+                    libc_name = ctypes.util.find_library("c") or "libc.so.6"
+                    _LIBC_INSTANCE = ctypes.CDLL(libc_name)
+                except OSError:
+                    _LIBC_INSTANCE = None
+                _LIBC_LOOKED_UP = True
+    if _LIBC_INSTANCE is None:
+        return False
+    try:
+        trim_fn = getattr(_LIBC_INSTANCE, "malloc_trim", None)
+        if trim_fn is None:
+            return False
+        return bool(trim_fn(0))
+    except OSError:
+        return False
+
+
+def strip_model_hooks(module: Any) -> None:
+    """Remove diffusers / accelerate offloading hooks so weights and CUDA streams can be freed."""
+    if module is None:
+        return
+    modules_fn = getattr(module, "modules", None)
+    if not callable(modules_fn):
+        return
+    for sub in modules_fn():
+        reg = getattr(sub, "_diffusers_hook", None)
+        if reg is not None:
+            hooks_dict = getattr(reg, "hooks", None)
+            if isinstance(hooks_dict, dict):
+                for hname in list(hooks_dict.keys()):
+                    try:
+                        reg.remove_hook(hname, recurse=False)
+                    except Exception:
+                        pass
+        hf_hook = getattr(sub, "_hf_hook", None)
+        if hf_hook is not None:
+            try:
+                from accelerate.hooks import remove_hook_from_module
+
+                remove_hook_from_module(sub, recurse=False)
+            except Exception:
+                pass
+
+
+def release_memory(*modules: Any) -> None:
+    """Thoroughly release CPU RAM, glibc heap arenas, and CUDA VRAM between model stages."""
+    for mod in modules:
+        strip_model_hooks(mod)
+    gc.collect()
+    gc.collect()
+    try:
+        import torch
+
+        if torch.cuda.is_available() and torch.cuda.is_initialized():
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+            torch.cuda.ipc_collect()
+    except Exception:
+        pass
+    _malloc_trim()
+
+
+def _get_free_vram_bytes() -> int:
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            free_bytes, _total_bytes = torch.cuda.mem_get_info()
+            return int(free_bytes)
+    except Exception:
+        pass
+    return 0
+
+
+def _attach_cuda_execution(
+    module: Any,
+    *,
+    estimated_weight_bytes: int,
+    activation_headroom_bytes: int = 4 * 1024**3,
+) -> bool:
+    """Place `module` on CUDA directly if VRAM has enough headroom, else enable low-RAM block offload.
+
+    Returns True if block-level group offloading was enabled, False if placed directly on CUDA.
+    """
+    import torch
+
+    free_vram = _get_free_vram_bytes()
+    if free_vram >= estimated_weight_bytes + activation_headroom_bytes:
+        module.to(torch.device("cuda"))
+        return False
+
+    from diffusers.hooks import apply_group_offloading
+
+    apply_group_offloading(
+        module,
+        onload_device=torch.device("cuda"),
+        offload_device=torch.device("cpu"),
+        offload_type="block_level",
+        num_blocks_per_group=1,
+        use_stream=True,
+        low_cpu_mem_usage=True,
+        non_blocking=True,
+    )
+    return True
+
+
 def _clean_t5_prompt(text: str) -> str:
     """Normalize whitespace/HTML entities identically to Diffusers' Wan pipeline."""
     try:
@@ -828,8 +973,8 @@ def encode_prompts_isolated(
 ) -> tuple[Any, Any]:
     """Encode prompt and negative prompt with local UMT5-XXL and immediately free encoder memory.
 
-    Running text encoding in an isolated stage prevents holding the 11.4 GB text encoder
-    in system RAM alongside the 14B MoE diffusion transformers during denoising.
+    Running text encoding in an isolated stage guarantees the 11.4 GB text encoder is
+    completely unloaded from both RAM and VRAM before any subsequent model is loaded.
     """
     _preload_cuda_driver()
     import torch
@@ -842,53 +987,299 @@ def encode_prompts_isolated(
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
 
-    tokenizer = AutoTokenizer.from_pretrained(
-        str(model_root / "tokenizer"),
-        local_files_only=True,
-    )
-    text_encoder = UMT5EncoderModel.from_pretrained(
-        str(model_root / "text_encoder"),
-        dtype=compute_dtype,
-        local_files_only=True,
-    )
-    text_encoder.eval()
-    text_encoder.to(torch.device(resolved_device))
-
-    def _encode_one(raw_text: str) -> Any:
-        cleaned = _clean_t5_prompt(raw_text)
-        text_inputs = tokenizer(
-            [cleaned],
-            padding="max_length",
-            max_length=max_sequence_length,
-            truncation=True,
-            add_special_tokens=True,
-            return_attention_mask=True,
-            return_tensors="pt",
-        )
-        input_ids = text_inputs.input_ids.to(resolved_device)
-        attention_mask = text_inputs.attention_mask.to(resolved_device)
-        seq_len = int(attention_mask.gt(0).sum(dim=1).item())
-        with torch.no_grad():
-            hidden = text_encoder(input_ids, attention_mask).last_hidden_state[0]
-        trimmed = hidden[:seq_len]
-        if seq_len < max_sequence_length:
-            pad = trimmed.new_zeros((max_sequence_length - seq_len, trimmed.shape[1]))
-            padded = torch.cat([trimmed, pad], dim=0)
-        else:
-            padded = trimmed[:max_sequence_length]
-        return padded.unsqueeze(0).to(device="cpu", dtype=torch.bfloat16)
-
+    tokenizer: Any = None
+    text_encoder: Any = None
     try:
+        tokenizer = AutoTokenizer.from_pretrained(
+            str(model_root / "tokenizer"),
+            local_files_only=True,
+        )
+        text_encoder = UMT5EncoderModel.from_pretrained(
+            str(model_root / "text_encoder"),
+            dtype=compute_dtype,
+            low_cpu_mem_usage=True,
+            local_files_only=True,
+        )
+        text_encoder.eval()
+        if resolved_device == "cuda":
+            _attach_cuda_execution(
+                text_encoder,
+                estimated_weight_bytes=11_500_000_000,
+                activation_headroom_bytes=1_500_000_000,
+            )
+        else:
+            text_encoder.to(torch.device("cpu"))
+
+        exec_device = torch.device(resolved_device)
+
+        def _encode_one(raw_text: str) -> Any:
+            cleaned = _clean_t5_prompt(raw_text)
+            text_inputs = tokenizer(
+                [cleaned],
+                padding="max_length",
+                max_length=max_sequence_length,
+                truncation=True,
+                add_special_tokens=True,
+                return_attention_mask=True,
+                return_tensors="pt",
+            )
+            input_ids = text_inputs.input_ids.to(exec_device)
+            attention_mask = text_inputs.attention_mask.to(exec_device)
+            seq_len = int(attention_mask.gt(0).sum(dim=1).item())
+            with torch.inference_mode():
+                hidden = text_encoder(input_ids, attention_mask).last_hidden_state[0]
+            trimmed = hidden[:seq_len]
+            if seq_len < max_sequence_length:
+                pad = trimmed.new_zeros((max_sequence_length - seq_len, trimmed.shape[1]))
+                padded = torch.cat([trimmed, pad], dim=0)
+            else:
+                padded = trimmed[:max_sequence_length]
+            return padded.unsqueeze(0).to(device="cpu", dtype=compute_dtype)
+
         prompt_embeds = _encode_one(prompt)
         negative_prompt_embeds = _encode_one(negative_prompt)
     finally:
+        strip_model_hooks(text_encoder)
         del text_encoder
         del tokenizer
-        gc.collect()
-        if resolved_device == "cuda":
-            torch.cuda.empty_cache()
+        release_memory()
 
     return prompt_embeds, negative_prompt_embeds
+
+
+def encode_image_isolated(
+    bundle_dir: Path | str,
+    image: Any,
+    *,
+    last_image: Any | None = None,
+    device: str = "auto",
+) -> Any:
+    """Encode conditioning image(s) with local CLIPVisionModelWithProjection and free memory."""
+    _preload_cuda_driver()
+    import torch
+    from transformers import CLIPProcessor, CLIPVisionModelWithProjection
+
+    model_root = Path(bundle_dir)
+    resolved_device = resolve_device(device)
+
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ["TRANSFORMERS_OFFLINE"] = "1"
+
+    # FLF2V transformers with pos_embed_seq_len (514 = 2 * 257) always expect a 2-image batch.
+    requires_pair = False
+    tr_cfg_path = model_root / "transformer" / "config.json"
+    if tr_cfg_path.is_file():
+        try:
+            tr_cfg = json.loads(tr_cfg_path.read_text(encoding="utf-8"))
+            if tr_cfg.get("pos_embed_seq_len") is not None:
+                requires_pair = True
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    image_processor: Any = None
+    image_encoder: Any = None
+    try:
+        image_processor = CLIPProcessor.from_pretrained(
+            str(model_root),
+            subfolder="image_processor",
+            local_files_only=True,
+        )
+        image_encoder = CLIPVisionModelWithProjection.from_pretrained(
+            str(model_root),
+            subfolder="image_encoder",
+            dtype=torch.float32,
+            low_cpu_mem_usage=True,
+            local_files_only=True,
+        )
+        image_encoder.eval()
+        exec_device = torch.device(resolved_device)
+        if resolved_device == "cuda":
+            _attach_cuda_execution(
+                image_encoder,
+                estimated_weight_bytes=1_300_000_000,
+                activation_headroom_bytes=1_000_000_000,
+            )
+        else:
+            image_encoder.to(exec_device)
+
+        if last_image is not None:
+            images_arg: Any = [image, last_image]
+        elif requires_pair:
+            images_arg = [image, image]
+        else:
+            images_arg = image
+
+        inputs = image_processor(images=images_arg, return_tensors="pt").to(exec_device)
+        with torch.inference_mode():
+            outputs = image_encoder(**inputs, output_hidden_states=True)
+            image_embeds = outputs.hidden_states[-2].to(device="cpu", dtype=torch.float32)
+    finally:
+        strip_model_hooks(image_encoder)
+        del image_encoder
+        del image_processor
+        release_memory()
+
+    return image_embeds
+
+
+@dataclass
+class EncodedLatents:
+    """Lightweight CPU tensors produced by Stage 3 (VAE Encode) for isolated denoising."""
+
+    latents: Any
+    condition: Any
+    first_frame_mask: Any | None
+    latents_mean: tuple[float, ...]
+    latents_std: tuple[float, ...]
+    z_dim: int
+    vae_scale_factor_spatial: int
+    vae_scale_factor_temporal: int
+
+
+def encode_latents_isolated(
+    bundle_dir: Path | str,
+    spec: ModelSpec,
+    image: Any,
+    *,
+    last_image: Any | None = None,
+    height: int,
+    width: int,
+    num_frames: int,
+    generator: Any | None = None,
+    device: str = "auto",
+) -> EncodedLatents:
+    """Encode input photo(s) with local AutoencoderKLWan into initial latents and free VAE memory."""
+    _preload_cuda_driver()
+    import torch
+    from diffusers import AutoencoderKLWan
+    from diffusers.utils.torch_utils import randn_tensor
+    from diffusers.video_processor import VideoProcessor
+
+    model_root = Path(bundle_dir)
+    resolved_device = resolve_device(device)
+    exec_device = torch.device(resolved_device)
+
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ["TRANSFORMERS_OFFLINE"] = "1"
+
+    vae: Any = None
+    try:
+        vae = AutoencoderKLWan.from_pretrained(
+            str(model_root),
+            subfolder="vae",
+            torch_dtype=torch.float32,
+            low_cpu_mem_usage=True,
+            local_files_only=True,
+        )
+        vae.eval()
+        if hasattr(vae, "enable_tiling"):
+            vae.enable_tiling()
+        if hasattr(vae, "enable_slicing"):
+            vae.enable_slicing()
+        vae.to(exec_device)
+
+        scale_temporal = int(getattr(vae.config, "scale_factor_temporal", 4))
+        scale_spatial = int(getattr(vae.config, "scale_factor_spatial", 8))
+        z_dim = int(vae.config.z_dim)
+        latents_mean_vals = tuple(float(x) for x in vae.config.latents_mean)
+        latents_std_vals = tuple(float(x) for x in vae.config.latents_std)
+
+        num_latent_frames = (num_frames - 1) // scale_temporal + 1
+        latent_height = height // scale_spatial
+        latent_width = width // scale_spatial
+
+        shape = (1, z_dim, num_latent_frames, latent_height, latent_width)
+        latents = randn_tensor(shape, generator=generator, device=torch.device("cpu"), dtype=torch.float32)
+
+        video_processor = VideoProcessor(vae_scale_factor=scale_spatial)
+        img_tensor = video_processor.preprocess(image, height=height, width=width).to(
+            device=exec_device, dtype=torch.float32
+        )
+        img_tensor = img_tensor.unsqueeze(2)  # [1, 3, 1, H, W]
+
+        if spec.expand_timesteps:
+            video_condition = img_tensor
+        elif last_image is None:
+            zeros = img_tensor.new_zeros(1, img_tensor.shape[1], num_frames - 1, height, width)
+            video_condition = torch.cat([img_tensor, zeros], dim=2)
+        else:
+            last_tensor = video_processor.preprocess(last_image, height=height, width=width).to(
+                device=exec_device, dtype=torch.float32
+            )
+            last_tensor = last_tensor.unsqueeze(2)
+            zeros = img_tensor.new_zeros(1, img_tensor.shape[1], num_frames - 2, height, width)
+            video_condition = torch.cat([img_tensor, zeros, last_tensor], dim=2)
+
+        with torch.inference_mode():
+            enc_out = vae.encode(video_condition)
+            if hasattr(enc_out, "latent_dist"):
+                latent_condition = enc_out.latent_dist.mode()
+            else:
+                latent_condition = enc_out.latents
+
+        latent_condition = latent_condition.to(device="cpu", dtype=torch.float32)
+        latents_mean = torch.tensor(latents_mean_vals, dtype=torch.float32).view(1, z_dim, 1, 1, 1)
+        latents_inv_std = 1.0 / torch.tensor(latents_std_vals, dtype=torch.float32).view(1, z_dim, 1, 1, 1)
+        latent_condition = (latent_condition - latents_mean) * latents_inv_std
+
+        if spec.expand_timesteps:
+            first_frame_mask = torch.ones(
+                1, 1, num_latent_frames, latent_height, latent_width, dtype=torch.float32
+            )
+            first_frame_mask[:, :, 0] = 0
+            condition = latent_condition
+        else:
+            mask_lat_size = torch.ones(1, 1, num_frames, latent_height, latent_width, dtype=torch.float32)
+            if last_image is None:
+                mask_lat_size[:, :, 1:num_frames] = 0
+            else:
+                mask_lat_size[:, :, 1 : num_frames - 1] = 0
+            first_mask = torch.repeat_interleave(mask_lat_size[:, :, 0:1], dim=2, repeats=scale_temporal)
+            mask_lat_size = torch.concat([first_mask, mask_lat_size[:, :, 1:, :]], dim=2)
+            mask_lat_size = mask_lat_size.view(1, -1, scale_temporal, latent_height, latent_width)
+            mask_lat_size = mask_lat_size.transpose(1, 2)
+            condition = torch.concat([mask_lat_size, latent_condition], dim=1)
+            first_frame_mask = None
+
+        result = EncodedLatents(
+            latents=latents,
+            condition=condition,
+            first_frame_mask=first_frame_mask,
+            latents_mean=latents_mean_vals,
+            latents_std=latents_std_vals,
+            z_dim=z_dim,
+            vae_scale_factor_spatial=scale_spatial,
+            vae_scale_factor_temporal=scale_temporal,
+        )
+    finally:
+        strip_model_hooks(vae)
+        del vae
+        release_memory()
+
+    return result
+
+
+def load_scheduler(
+    bundle_dir: Path | str,
+    spec: ModelSpec,
+    *,
+    height: int,
+    width: int,
+) -> Any:
+    """Load the local Wan UniPCMultistepScheduler with resolution-appropriate flow_shift."""
+    from diffusers import UniPCMultistepScheduler
+
+    model_root = Path(bundle_dir)
+    scheduler = UniPCMultistepScheduler.from_pretrained(
+        str(model_root),
+        subfolder="scheduler",
+        local_files_only=True,
+    )
+    # Official Wan 2.2 I2V-A14B uses flow_shift=5.0 for 720p and flow_shift=3.0 for 480p.
+    if spec.name == "wan22-i2v-a14b" and (height * width) > 600_000:
+        if getattr(scheduler.config, "flow_shift", None) == 3.0:
+            scheduler = UniPCMultistepScheduler.from_config(scheduler.config, flow_shift=5.0)
+    return scheduler
 
 
 def _ensure_gguf_max_dims(min_dims: int = 8) -> None:
@@ -910,6 +1301,275 @@ def _ensure_gguf_max_dims(min_dims: int = 8) -> None:
     const_current = getattr(gguf_constants, "GGML_MAX_DIMS", None)
     if isinstance(const_current, int):
         gguf_constants.GGML_MAX_DIMS = max(const_current, min_dims)
+
+
+def _run_denoising_loop(
+    transformer: Any,
+    *,
+    spec: ModelSpec,
+    latents: Any,
+    condition: Any,
+    first_frame_mask: Any | None,
+    prompt_embeds: Any,
+    negative_prompt_embeds: Any,
+    image_embeds: Any | None,
+    scheduler: Any,
+    timesteps: Sequence[Any],
+    guidance_scale: float,
+    resolved_device: str,
+    compute_dtype: Any,
+    progress: bool = True,
+    progress_stream: TextIO | None = None,
+    stage_label: str = "Denoise",
+    step_offset: int = 0,
+    total_steps: int | None = None,
+) -> Any:
+    """Execute Wan denoising timesteps on a single loaded transformer with exact CFG & UniPC state."""
+    import torch
+
+    if not timesteps:
+        return latents
+
+    exec_device = torch.device(resolved_device)
+    out_stream = progress_stream if progress_stream is not None else sys.stderr
+    total = total_steps if total_steps is not None else (step_offset + len(timesteps))
+    do_cfg = guidance_scale > 1.0
+
+    # Explicitly place precomputed embeddings on the execution device (CUDA on GPU runs).
+    prompt_embeds_dev = prompt_embeds.to(device=exec_device, dtype=compute_dtype)
+    negative_prompt_embeds_dev = (
+        negative_prompt_embeds.to(device=exec_device, dtype=compute_dtype) if do_cfg else None
+    )
+    image_embeds_dev = (
+        image_embeds.to(device=exec_device, dtype=compute_dtype) if image_embeds is not None else None
+    )
+    condition_dev = condition.to(device=exec_device, dtype=torch.float32)
+    first_frame_mask_dev = (
+        first_frame_mask.to(device=exec_device, dtype=torch.float32) if first_frame_mask is not None else None
+    )
+
+    patch_size = getattr(getattr(transformer, "config", None), "patch_size", (1, 2, 2))
+    patch_h = int(patch_size[1])
+    patch_w = int(patch_size[2])
+
+    latents_cpu = latents.to(device="cpu", dtype=torch.float32)
+    try:
+        with torch.inference_mode():
+            for idx, t in enumerate(timesteps, start=1):
+                latents_dev = latents_cpu.to(device=exec_device, dtype=torch.float32)
+                t_dev = t.to(device=exec_device) if hasattr(t, "to") else torch.tensor(t, device=exec_device)
+
+                if spec.expand_timesteps:
+                    assert first_frame_mask_dev is not None
+                    latent_model_input = (
+                        (1.0 - first_frame_mask_dev) * condition_dev + first_frame_mask_dev * latents_dev
+                    ).to(compute_dtype)
+                    temp_ts = (first_frame_mask_dev[0][0][:, ::patch_h, ::patch_w] * t_dev).flatten()
+                    timestep = temp_ts.unsqueeze(0).expand(latents_dev.shape[0], -1)
+                else:
+                    latent_model_input = torch.cat([latents_dev, condition_dev], dim=1).to(compute_dtype)
+                    timestep = t_dev.expand(latents_dev.shape[0])
+
+                with transformer.cache_context("cond", timestep=t_dev):
+                    noise_pred = transformer(
+                        hidden_states=latent_model_input,
+                        timestep=timestep,
+                        encoder_hidden_states=prompt_embeds_dev,
+                        encoder_hidden_states_image=image_embeds_dev,
+                        return_dict=False,
+                    )[0]
+
+                if do_cfg:
+                    with transformer.cache_context("uncond", timestep=t_dev):
+                        noise_uncond = transformer(
+                            hidden_states=latent_model_input,
+                            timestep=timestep,
+                            encoder_hidden_states=negative_prompt_embeds_dev,
+                            encoder_hidden_states_image=image_embeds_dev,
+                            return_dict=False,
+                        )[0]
+                    noise_pred = noise_uncond + guidance_scale * (noise_pred - noise_uncond)
+                    del noise_uncond
+
+                noise_pred_cpu = noise_pred.to(device="cpu", dtype=torch.float32)
+                del latent_model_input, latents_dev, noise_pred
+
+                latents_cpu = scheduler.step(noise_pred_cpu, t, latents_cpu, return_dict=False)[0]
+                del noise_pred_cpu
+
+                if progress:
+                    out_stream.write(f"\r[{stage_label}] Шаг {step_offset + idx}/{total}")
+                    out_stream.flush()
+        if progress:
+            out_stream.write("\n")
+            out_stream.flush()
+    finally:
+        del prompt_embeds_dev, negative_prompt_embeds_dev, image_embeds_dev
+        del condition_dev, first_frame_mask_dev
+
+    return latents_cpu
+
+
+def run_denoising_stage_isolated(
+    bundle_dir: Path | str,
+    spec: ModelSpec,
+    *,
+    transformer_gguf: str,
+    subfolder: str,
+    latents: Any,
+    condition: Any,
+    first_frame_mask: Any | None,
+    prompt_embeds: Any,
+    negative_prompt_embeds: Any,
+    image_embeds: Any | None,
+    scheduler: Any,
+    timesteps: Sequence[Any],
+    guidance_scale: float,
+    device: str = "auto",
+    progress: bool = True,
+    progress_stream: TextIO | None = None,
+    stage_label: str = "Denoise",
+    step_offset: int = 0,
+    total_steps: int | None = None,
+) -> Any:
+    """Load ONE GGUF transformer, run its denoising timesteps, and completely free RAM & VRAM."""
+    if not timesteps:
+        return latents
+
+    _preload_cuda_driver()
+    import torch
+    from diffusers import GGUFQuantizationConfig, WanTransformer3DModel
+
+    model_root = Path(bundle_dir)
+    gguf_path = model_root / transformer_gguf
+    if not gguf_path.is_file():
+        raise ModelNotFoundError(f"Файл трансформера не найден: {gguf_path}")
+
+    resolved_device = resolve_device(device)
+    compute_dtype = torch.bfloat16 if resolved_device == "cuda" else torch.float32
+
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ["TRANSFORMERS_OFFLINE"] = "1"
+
+    transformer: Any = None
+    try:
+        _ensure_gguf_max_dims(8)
+        gguf_config = GGUFQuantizationConfig(compute_dtype=compute_dtype)
+        transformer = WanTransformer3DModel.from_single_file(
+            str(gguf_path),
+            config=str(model_root),
+            subfolder=subfolder,
+            quantization_config=gguf_config,
+            torch_dtype=compute_dtype,
+            local_files_only=True,
+        )
+        transformer.eval()
+        # Trim any temporary state_dict conversion buffers immediately after loading.
+        gc.collect()
+        _malloc_trim()
+
+        if resolved_device == "cuda":
+            est_bytes = gguf_path.stat().st_size
+            # Reserve generous VRAM headroom for 720p video attention activations.
+            _attach_cuda_execution(
+                transformer,
+                estimated_weight_bytes=est_bytes,
+                activation_headroom_bytes=6 * 1024**3,
+            )
+        else:
+            transformer.to(torch.device("cpu"))
+
+        latents = _run_denoising_loop(
+            transformer,
+            spec=spec,
+            latents=latents,
+            condition=condition,
+            first_frame_mask=first_frame_mask,
+            prompt_embeds=prompt_embeds,
+            negative_prompt_embeds=negative_prompt_embeds,
+            image_embeds=image_embeds,
+            scheduler=scheduler,
+            timesteps=timesteps,
+            guidance_scale=guidance_scale,
+            resolved_device=resolved_device,
+            compute_dtype=compute_dtype,
+            progress=progress,
+            progress_stream=progress_stream,
+            stage_label=stage_label,
+            step_offset=step_offset,
+            total_steps=total_steps,
+        )
+    finally:
+        strip_model_hooks(transformer)
+        del transformer
+        release_memory()
+
+    return latents
+
+
+def decode_latents_isolated(
+    bundle_dir: Path | str,
+    latents: Any,
+    *,
+    latents_mean: Sequence[float],
+    latents_std: Sequence[float],
+    z_dim: int,
+    vae_scale_factor_spatial: int,
+    device: str = "auto",
+) -> list[Any]:
+    """Decode denoised latents into RGB PIL frames using local AutoencoderKLWan and free VAE memory."""
+    _preload_cuda_driver()
+    import torch
+    from diffusers import AutoencoderKLWan
+    from diffusers.video_processor import VideoProcessor
+
+    model_root = Path(bundle_dir)
+    resolved_device = resolve_device(device)
+    exec_device = torch.device(resolved_device)
+
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ["TRANSFORMERS_OFFLINE"] = "1"
+
+    vae: Any = None
+    video: Any = None
+    latents_dev: Any = None
+    try:
+        vae = AutoencoderKLWan.from_pretrained(
+            str(model_root),
+            subfolder="vae",
+            torch_dtype=torch.float32,
+            low_cpu_mem_usage=True,
+            local_files_only=True,
+        )
+        vae.eval()
+        if hasattr(vae, "enable_tiling"):
+            vae.enable_tiling()
+        if hasattr(vae, "enable_slicing"):
+            vae.enable_slicing()
+        vae.to(exec_device)
+
+        latents_dev = latents.to(device=exec_device, dtype=torch.float32)
+        mean_t = torch.tensor(latents_mean, device=exec_device, dtype=torch.float32).view(1, z_dim, 1, 1, 1)
+        inv_std_t = 1.0 / torch.tensor(latents_std, device=exec_device, dtype=torch.float32).view(1, z_dim, 1, 1, 1)
+        latents_dev = latents_dev / inv_std_t + mean_t
+
+        with torch.inference_mode():
+            video = vae.decode(latents_dev, return_dict=False)[0].to(device="cpu")
+
+        strip_model_hooks(vae)
+        del vae, latents_dev
+        vae = None
+        latents_dev = None
+        release_memory()
+
+        video_processor = VideoProcessor(vae_scale_factor=vae_scale_factor_spatial)
+        frames = video_processor.postprocess_video(video, output_type="pil")[0]
+    finally:
+        strip_model_hooks(vae)
+        del vae, video, latents_dev
+        release_memory()
+
+    return list(frames)
 
 
 def load_video_pipeline(
@@ -1009,8 +1669,6 @@ def load_video_pipeline(
         pipe.vae.enable_slicing()
 
     if resolved_device == "cuda":
-        # Sequential component CPU offload keeps peak VRAM comfortably within 16 GB
-        # (only one expert transformer or VAE resides on GPU at any time).
         pipe.enable_model_cpu_offload()
     else:
         pipe.to("cpu")

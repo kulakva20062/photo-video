@@ -14,6 +14,7 @@ from .model import (
     ensure_model,
     get_default_model_dir,
     get_model_spec,
+    release_memory,
 )
 from .upscaler import UPSCALER_SIZE_BYTES, ensure_upscaler, upscale_frames_realesrgan
 
@@ -32,6 +33,7 @@ __all__ = [
     "ensure_upscaler",
     "get_default_model_dir",
     "get_model_spec",
+    "release_memory",
     "save_mp4",
     "upscale_frames_realesrgan",
 ]

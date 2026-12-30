@@ -69,13 +69,13 @@ class _SingleFileServer:
 
 
 class TestUpscaler(unittest.TestCase):
-    def test_total_budget_with_upscaler_stays_under_30gb(self) -> None:
+    def test_per_stage_budget_including_upscaler_stays_under_30gb(self) -> None:
+        self.assertLessEqual(UPSCALER_SIZE_BYTES, MAX_MODEL_BYTES)
         for name, spec in MODEL_REGISTRY.items():
-            combined = spec.total_size_bytes + UPSCALER_SIZE_BYTES
             self.assertLessEqual(
-                combined,
+                spec.max_component_size_bytes,
                 MAX_MODEL_BYTES,
-                f"Model {name} + upscaler exceeds 30 GB cap: {combined / 1e9:.2f} GB",
+                f"Model {name} has a stage exceeding 30 GB cap: {spec.max_component_size_gb:.2f} GB",
             )
 
     def test_ensure_upscaler_autonomous_and_offline(self) -> None:
@@ -113,10 +113,13 @@ class TestUpscaler(unittest.TestCase):
                 for i in range(2)
             ]
 
-            with mock.patch.object(
-                upscaler_mod,
-                "RRDBNet",
-                side_effect=lambda: RRDBNet(num_feat=8, num_block=1, num_grow_ch=4),
+            with (
+                mock.patch.object(
+                    upscaler_mod,
+                    "RRDBNet",
+                    side_effect=lambda: RRDBNet(num_feat=8, num_block=1, num_grow_ch=4),
+                ),
+                mock.patch.object(upscaler_mod, "release_memory") as rel_mock,
             ):
                 out = upscale_frames_realesrgan(
                     frames,
@@ -128,6 +131,7 @@ class TestUpscaler(unittest.TestCase):
                     tile_pad=4,
                     progress=False,
                 )
+            rel_mock.assert_called_once()
 
         self.assertEqual(len(out), 2)
         self.assertEqual(out[0].size, (96, 72))

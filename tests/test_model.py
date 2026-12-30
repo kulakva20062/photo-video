@@ -249,9 +249,20 @@ class TestModelRegistryAndValidation(unittest.TestCase):
 
         removed: list[str] = []
 
+        class _FakeGroup:
+            def __init__(self) -> None:
+                self.cpu_param_dict = {"w": object()}
+                self.cpu_buffer_dict = {"b": object()}
+                self.stream = object()
+
+        fake_group = _FakeGroup()
+
+        class _FakeHook:
+            group = fake_group
+
         class _FakeReg:
             def __init__(self) -> None:
-                self.hooks = {"group_offloading": object()}
+                self.hooks = {"group_offloading": _FakeHook()}
 
             def remove_hook(self, name: str, recurse: bool = False) -> None:
                 removed.append(name)
@@ -264,6 +275,10 @@ class TestModelRegistryAndValidation(unittest.TestCase):
             model_mod.release_memory(mod)
 
         self.assertEqual(removed, ["group_offloading"])
+        self.assertEqual(fake_group.cpu_param_dict, {})
+        self.assertEqual(fake_group.cpu_buffer_dict, {})
+        self.assertIsNone(fake_group.stream)
+        self.assertFalse(hasattr(mod, "_diffusers_hook"))
         trim_mock.assert_called_once()
 
     def test_load_scheduler_sets_flow_shift_5_at_720p_for_wan22_i2v(self) -> None:
@@ -804,6 +819,227 @@ class TestModelRegistryAndValidation(unittest.TestCase):
             self.assertEqual(frames[0].size, (32, 32))
             after_vram = torch.cuda.memory_allocated()
             self.assertLessEqual(after_vram - baseline_vram, 16 * 1024 * 1024)
+
+    def test_umt5_and_clip_cuda_offloading_split_into_multiple_groups(self) -> None:
+        model_mod._preload_cuda_driver()
+        import torch
+
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA GPU not available")
+
+        from transformers import (
+            CLIPVisionConfig,
+            CLIPVisionModelWithProjection,
+            UMT5Config,
+            UMT5EncoderModel,
+        )
+
+        def _count_groups(module: torch.nn.Module) -> int:
+            group_ids: set[int] = set()
+            for sub in module.modules():
+                reg = getattr(sub, "_diffusers_hook", None)
+                if reg is None:
+                    continue
+                for hook in getattr(reg, "hooks", {}).values():
+                    g = getattr(hook, "group", None)
+                    if g is not None:
+                        group_ids.add(id(g))
+            return len(group_ids)
+
+        # 1) UMT5EncoderModel must split encoder.block into num_layers + 1 groups (not 1 monolithic group)
+        cfg = UMT5Config(vocab_size=128, d_model=32, d_kv=8, d_ff=64, num_layers=4, num_heads=4)
+        m_ref = UMT5EncoderModel(cfg).to(device="cuda", dtype=torch.bfloat16).eval()
+        ids = torch.randint(0, 128, (1, 16), device="cuda")
+        mask = torch.ones((1, 16), dtype=torch.long, device="cuda")
+        with torch.inference_mode():
+            ref_out = m_ref(ids, mask).last_hidden_state.clone()
+
+        m_off = UMT5EncoderModel(cfg).to(dtype=torch.bfloat16).eval()
+        m_off.load_state_dict(m_ref.cpu().state_dict())
+        del m_ref
+
+        used = model_mod._attach_cuda_execution(
+            m_off,
+            estimated_weight_bytes=25 * 1024**3,
+            offload_type="block_level",
+            use_stream=False,
+            offload_submodule=m_off.encoder,
+        )
+        self.assertTrue(used)
+        self.assertEqual(_count_groups(m_off), 5)  # 4 UMT5Blocks + 1 embed/norm group
+        with torch.inference_mode():
+            o1 = m_off(ids, mask).last_hidden_state
+            o2 = m_off(ids, mask).last_hidden_state
+        self.assertEqual((o1 - ref_out).abs().max().item(), 0.0)
+        self.assertEqual((o2 - ref_out).abs().max().item(), 0.0)
+        self.assertEqual(m_off.shared.weight.device.type, "cpu")
+        model_mod.strip_model_hooks(m_off)
+        self.assertEqual(_count_groups(m_off), 0)
+        del m_off, o1, o2, ref_out, ids, mask
+
+        # 2) Wrapper without direct ModuleList (CLIPVisionModelWithProjection) must fall back from
+        #    block_level to leaf_level instead of collapsing into a single monolithic group.
+        ccfg = CLIPVisionConfig(
+            hidden_size=32, intermediate_size=64, num_hidden_layers=3, num_attention_heads=4,
+            image_size=32, patch_size=16,
+        )
+        c_ref = CLIPVisionModelWithProjection(ccfg).to("cuda").eval()
+        px = torch.randn(2, 3, 32, 32, device="cuda")
+        with torch.inference_mode():
+            cref = c_ref(pixel_values=px, output_hidden_states=True).hidden_states[-2].clone()
+
+        c_off = CLIPVisionModelWithProjection(ccfg).eval()
+        c_off.load_state_dict(c_ref.cpu().state_dict())
+        del c_ref
+
+        used_clip = model_mod._attach_cuda_execution(
+            c_off,
+            estimated_weight_bytes=25 * 1024**3,
+            offload_type="block_level",  # Intentionally request block_level to test auto leaf_level fallback
+            use_stream=False,
+        )
+        self.assertTrue(used_clip)
+        self.assertGreater(_count_groups(c_off), 10)
+        with torch.inference_mode():
+            cout = c_off(pixel_values=px, output_hidden_states=True).hidden_states[-2]
+        self.assertEqual((cout - cref).abs().max().item(), 0.0)
+        model_mod.strip_model_hooks(c_off)
+        del c_off, cout, cref, px
+        model_mod.release_memory()
+
+    def test_encode_image_isolated_real_clip_and_pos_embed_pair(self) -> None:
+        model_mod._preload_cuda_driver()
+        import torch
+        from PIL import Image
+        from transformers import CLIPImageProcessor, CLIPVisionConfig, CLIPVisionModelWithProjection
+
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ccfg = CLIPVisionConfig(
+                hidden_size=32, intermediate_size=64, num_hidden_layers=2, num_attention_heads=4,
+                image_size=32, patch_size=16,
+            )
+            cm = CLIPVisionModelWithProjection(ccfg).eval()
+            cm.save_pretrained(str(root / "image_encoder"))
+            # Save only preprocessor_config.json (no tokenizer files required by CLIPImageProcessorPil)
+            ip = CLIPImageProcessor(size={"shortest_edge": 32}, crop_size={"height": 32, "width": 32})
+            ip.save_pretrained(str(root / "image_processor"))
+            (root / "transformer").mkdir()
+            (root / "transformer" / "config.json").write_text(
+                json.dumps({"pos_embed_seq_len": 514}), encoding="utf-8"
+            )
+            del cm, ip
+            model_mod.release_memory()
+
+            img = Image.new("RGB", (64, 64), (100, 150, 200))
+            emb_pair = model_mod.encode_image_isolated(root, img, last_image=img, device=device)
+            emb_none = model_mod.encode_image_isolated(root, img, last_image=None, device=device)
+
+        self.assertEqual(tuple(emb_pair.shape), (2, 5, 32))
+        self.assertEqual(tuple(emb_none.shape), (2, 5, 32))
+        self.assertEqual(emb_pair.dtype, torch.float32)
+        self.assertTrue(torch.isfinite(emb_pair).all().item())
+        self.assertEqual((emb_pair - emb_none).abs().max().item(), 0.0)
+
+    def test_real_q8_0_gguf_from_single_file_block_offload_and_pinned_host_cleanup(self) -> None:
+        model_mod._preload_cuda_driver()
+        import torch
+
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA GPU not available")
+
+        import gguf
+        import diffusers.hooks.group_offloading as go
+        from diffusers import GGUFQuantizationConfig, UniPCMultistepScheduler, WanTransformer3DModel
+        from diffusers.quantizers.gguf.utils import GGUFParameter
+
+        model_mod._ensure_gguf_max_dims(8)
+        torch.manual_seed(42)
+        tr_fp = WanTransformer3DModel(
+            patch_size=(1, 2, 2),
+            num_attention_heads=2,
+            attention_head_dim=32,
+            in_channels=36,
+            out_channels=16,
+            text_dim=64,
+            freq_dim=32,
+            ffn_dim=64,
+            num_layers=2,
+            cross_attn_norm=True,
+            qk_norm="rms_norm_across_heads",
+            eps=1e-6,
+            image_dim=None,
+            added_kv_proj_dim=None,
+            rope_max_seq_len=128,
+        ).eval()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tr_fp.save_config(str(root / "transformer"))
+            gguf_path = root / "transformer" / "model.gguf"
+
+            writer = gguf.GGUFWriter(str(gguf_path), arch="wan")
+            for name, tensor in tr_fp.state_dict().items():
+                arr = tensor.detach().cpu().float().numpy()
+                if arr.ndim == 2 and arr.shape[-1] % 32 == 0 and "norm" not in name and "scale_shift" not in name:
+                    q = gguf.quants.quantize(arr, gguf.GGMLQuantizationType.Q8_0)
+                    writer.add_tensor(name, q, raw_dtype=gguf.GGMLQuantizationType.Q8_0)
+                else:
+                    writer.add_tensor(name, arr)
+            writer.write_header_to_file()
+            writer.write_kv_data_to_file()
+            writer.write_tensors_to_file()
+            writer.close()
+            del tr_fp
+
+            gguf_cfg = GGUFQuantizationConfig(compute_dtype=torch.bfloat16)
+            tr_direct = WanTransformer3DModel.from_single_file(
+                str(gguf_path), config=str(root), subfolder="transformer",
+                quantization_config=gguf_cfg, torch_dtype=torch.bfloat16, local_files_only=True,
+            ).eval().to("cuda")
+            tr_offload = WanTransformer3DModel.from_single_file(
+                str(gguf_path), config=str(root), subfolder="transformer",
+                quantization_config=gguf_cfg, torch_dtype=torch.bfloat16, local_files_only=True,
+            ).eval()
+
+            self.assertTrue(any(isinstance(p, GGUFParameter) for p in tr_offload.parameters()))
+            used = model_mod._attach_cuda_execution(tr_offload, estimated_weight_bytes=25 * 1024**3)
+            self.assertTrue(used)
+
+            spec = get_model_spec("wan22-i2v-a14b")
+            s1 = UniPCMultistepScheduler(
+                num_train_timesteps=1000, prediction_type="flow_prediction", use_flow_sigmas=True, flow_shift=5.0
+            )
+            s2 = UniPCMultistepScheduler.from_config(s1.config)
+            s1.set_timesteps(3, device="cpu")
+            s2.set_timesteps(3, device="cpu")
+
+            torch.manual_seed(7)
+            lat0 = torch.randn(1, 16, 2, 4, 4, dtype=torch.float32)
+            cond = torch.randn(1, 20, 2, 4, 4, dtype=torch.float32)
+            pos = torch.randn(1, 8, 64, dtype=torch.bfloat16)
+            neg = torch.randn(1, 8, 64, dtype=torch.bfloat16)
+
+            out_direct = model_mod._run_denoising_loop(
+                tr_direct, spec=spec, latents=lat0.clone(), condition=cond, first_frame_mask=None,
+                prompt_embeds=pos, negative_prompt_embeds=neg, image_embeds=None,
+                scheduler=s1, timesteps=list(s1.timesteps), guidance_scale=3.5,
+                resolved_device="cuda", compute_dtype=torch.bfloat16, progress=False,
+            )
+            out_offload = model_mod._run_denoising_loop(
+                tr_offload, spec=spec, latents=lat0.clone(), condition=cond, first_frame_mask=None,
+                prompt_embeds=pos, negative_prompt_embeds=neg, image_embeds=None,
+                scheduler=s2, timesteps=list(s2.timesteps), guidance_scale=3.5,
+                resolved_device="cuda", compute_dtype=torch.bfloat16, progress=False,
+            )
+            self.assertEqual((out_direct - out_offload).abs().max().item(), 0.0)
+            self.assertTrue(torch.isfinite(out_offload).all().item())
+
+            model_mod.strip_model_hooks(tr_offload)
+            del tr_offload, tr_direct
+            model_mod.release_memory()
+            self.assertEqual(len(go._STREAM_PINNED_STAGING), 0)
 
 
 class TestAutonomousDownload(unittest.TestCase):

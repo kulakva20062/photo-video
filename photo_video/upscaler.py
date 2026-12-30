@@ -217,9 +217,13 @@ def upscale_frames_realesrgan(
         raise ModelNotFoundError(f"Файл весов апскейлера не найден: {path}")
 
     model: RRDBNet | None = None
+    ckpt: Any = None
+    state_dict: Any = None
+    tensor: Any = None
+    sr: Any = None
     try:
         try:
-            ckpt: Any = torch.load(str(path), map_location="cpu", weights_only=True)
+            ckpt = torch.load(str(path), map_location="cpu", weights_only=True)
         except Exception as exc:
             raise ModelError(f"Не удалось загрузить веса апскейлера '{path}': {exc}") from exc
 
@@ -229,7 +233,8 @@ def upscale_frames_realesrgan(
             model.load_state_dict(state_dict, strict=True)
         except Exception as exc:
             raise ModelError(f"Некорректная структура весов Real-ESRGAN '{path}': {exc}") from exc
-        del ckpt, state_dict
+        ckpt = None
+        state_dict = None
 
         use_fp16 = resolved_device == "cuda"
         dtype = torch.float16 if use_fp16 else torch.float32
@@ -242,7 +247,8 @@ def upscale_frames_realesrgan(
 
         with torch.inference_mode():
             for idx, frame in enumerate(frames, start=1):
-                arr = np.asarray(frame.convert("RGB"), dtype=np.float32) / 255.0
+                rgb = frame if frame.mode == "RGB" else frame.convert("RGB")
+                arr = np.asarray(rgb, dtype=np.float32) / 255.0
                 tensor = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0).to(device=resolved_device, dtype=dtype)
                 sr = _upscale_tensor_tiled(model, tensor, scale=4, tile_size=tile_size, tile_pad=tile_pad)
                 sr_np = (
@@ -256,7 +262,8 @@ def upscale_frames_realesrgan(
                     .cpu()
                     .numpy()
                 )
-                del tensor, sr
+                tensor = None
+                sr = None
                 sr_img = Image.fromarray(sr_np, mode="RGB")
                 del sr_np
                 if sr_img.size != (out_w, out_h):
@@ -269,7 +276,7 @@ def upscale_frames_realesrgan(
             out_stream.write("\n")
             out_stream.flush()
     finally:
-        del model
+        del sr, tensor, state_dict, ckpt, model
         release_memory()
 
     return upscaled

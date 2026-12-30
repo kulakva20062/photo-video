@@ -390,12 +390,14 @@ class WallpaperAnimator:
                 loop_mode=resolved_loop,
                 crossfade_frames=crossfade_frames,
             )
+            del frames
         else:
             looped = apply_loop_mode(
                 frames,
                 loop_mode=resolved_loop,
                 crossfade_frames=crossfade_frames,
             )
+            del frames
             if needs_upscale:
                 self._log_stage(f"Этап 6: Нейро-апскейл Real-ESRGAN x4plus до {out_w}x{out_h}...")
                 assert self._upscaler_path is not None
@@ -460,14 +462,19 @@ class WallpaperAnimator:
             crossfade_frames=crossfade_frames,
         )
         scaled = resize_frames(frames, max_width=video_max_width, max_height=video_max_height)
-        return encode_mp4_bytes(
-            scaled,
-            source_fps=source_fps,
-            output_fps=fps,
-            interpolate=interpolate,
-            codec=codec,
-            crf=crf,
-        )
+        del frames
+        try:
+            return encode_mp4_bytes(
+                scaled,
+                source_fps=source_fps,
+                output_fps=fps,
+                interpolate=interpolate,
+                codec=codec,
+                crf=crf,
+            )
+        finally:
+            del scaled
+            release_memory()
 
     def animate_to_file(
         self,

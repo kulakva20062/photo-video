@@ -187,7 +187,6 @@ def apply_loop_mode(
     if overlap <= 0 or total <= overlap * 2:
         return seq
 
-    arrays = [np.asarray(img, dtype=np.float32) for img in seq]
     body_len = total - overlap
     blended: list[Image.Image] = []
 
@@ -196,8 +195,8 @@ def apply_loop_mode(
             # Cosine ease-in-out blend: transitions seamlessly from tail end into head.
             t = (idx + 1) / (overlap + 1)
             alpha = 0.5 * (1.0 - math.cos(math.pi * t))
-            head_arr = arrays[idx]
-            tail_arr = arrays[body_len + idx]
+            head_arr = np.asarray(seq[idx], dtype=np.float32)
+            tail_arr = np.asarray(seq[body_len + idx], dtype=np.float32)
             mixed = alpha * head_arr + (1.0 - alpha) * tail_arr
             blended.append(
                 Image.fromarray(np.rint(np.clip(mixed, 0.0, 255.0)).astype(np.uint8), mode="RGB")
@@ -342,7 +341,7 @@ def encode_mp4_bytes(
                 assert proc.stdin is not None
                 try:
                     for frame in frames:
-                        rgb_frame = frame.convert("RGB")
+                        rgb_frame = frame if frame.mode == "RGB" else frame.convert("RGB")
                         if rgb_frame.size != (width, height):
                             rgb_frame = rgb_frame.resize((width, height), Image.Resampling.LANCZOS)
                         proc.stdin.write(rgb_frame.tobytes())

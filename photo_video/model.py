@@ -874,10 +874,23 @@ def strip_model_hooks(module: Any) -> None:
             hooks_dict = getattr(reg, "hooks", None)
             if isinstance(hooks_dict, dict):
                 for hname in list(hooks_dict.keys()):
+                    hook = hooks_dict.get(hname)
+                    group = getattr(hook, "group", None)
                     try:
                         reg.remove_hook(hname, recurse=False)
                     except Exception:
                         pass
+                    if group is not None:
+                        for dict_attr in ("cpu_param_dict", "cpu_buffer_dict"):
+                            d = getattr(group, dict_attr, None)
+                            if isinstance(d, dict):
+                                d.clear()
+                        if hasattr(group, "stream"):
+                            group.stream = None
+            try:
+                delattr(sub, "_diffusers_hook")
+            except Exception:
+                pass
         hf_hook = getattr(sub, "_hf_hook", None)
         if hf_hook is not None:
             try:
@@ -889,7 +902,7 @@ def strip_model_hooks(module: Any) -> None:
 
 
 def release_memory(*modules: Any) -> None:
-    """Thoroughly release CPU RAM, glibc heap arenas, and CUDA VRAM between model stages."""
+    """Thoroughly release CPU RAM, pinned host slabs, glibc heap arenas, and CUDA VRAM."""
     for mod in modules:
         strip_model_hooks(mod)
     gc.collect()
@@ -901,6 +914,9 @@ def release_memory(*modules: Any) -> None:
             torch.cuda.synchronize()
             torch.cuda.empty_cache()
             torch.cuda.ipc_collect()
+        host_empty = getattr(getattr(torch, "_C", None), "_host_emptyCache", None)
+        if callable(host_empty):
+            host_empty()
     except Exception:
         pass
     _malloc_trim()
@@ -918,15 +934,36 @@ def _get_free_vram_bytes() -> int:
     return 0
 
 
+def _has_block_level_children(module: Any) -> bool:
+    """Return True if `apply_group_offloading(offload_type='block_level')` can split `module`."""
+    import torch
+
+    if getattr(module, "_group_offload_block_modules", None):
+        return True
+    for _name, child in module.named_children():
+        if isinstance(child, (torch.nn.ModuleList, torch.nn.Sequential)):
+            return True
+    return False
+
+
 def _attach_cuda_execution(
     module: Any,
     *,
     estimated_weight_bytes: int,
     activation_headroom_bytes: int = 4 * 1024**3,
+    offload_type: str = "block_level",
+    use_stream: bool = True,
+    offload_submodule: Any | None = None,
 ) -> bool:
-    """Place `module` on CUDA directly if VRAM has enough headroom, else enable low-RAM block offload.
+    """Place `module` on CUDA directly if VRAM has enough headroom, else enable low-RAM offloading.
 
-    Returns True if block-level group offloading was enabled, False if placed directly on CUDA.
+    When `offload_type='block_level'` is requested on a wrapper module with no direct
+    `ModuleList`/`Sequential` child (e.g. `UMT5EncoderModel` or `CLIPVisionModelWithProjection`),
+    `diffusers` would otherwise lump all parameters into one monolithic group and double RAM via
+    pinned staging. Callers can pass `offload_submodule` (e.g. `text_encoder.encoder`), and as a
+    safety net this helper automatically falls back to `leaf_level` if the target cannot be split.
+
+    Returns True if group offloading was enabled, False if placed directly on CUDA.
     """
     import torch
 
@@ -937,16 +974,23 @@ def _attach_cuda_execution(
 
     from diffusers.hooks import apply_group_offloading
 
-    apply_group_offloading(
-        module,
-        onload_device=torch.device("cuda"),
-        offload_device=torch.device("cpu"),
-        offload_type="block_level",
-        num_blocks_per_group=1,
-        use_stream=True,
-        low_cpu_mem_usage=True,
-        non_blocking=True,
-    )
+    target = offload_submodule if offload_submodule is not None else module
+    resolved_offload_type = offload_type
+    if resolved_offload_type == "block_level" and not _has_block_level_children(target):
+        resolved_offload_type = "leaf_level"
+
+    offload_kwargs: dict[str, Any] = {
+        "onload_device": torch.device("cuda"),
+        "offload_device": torch.device("cpu"),
+        "offload_type": resolved_offload_type,
+        "use_stream": use_stream,
+        "low_cpu_mem_usage": True,
+        "non_blocking": True,
+    }
+    if resolved_offload_type == "block_level":
+        offload_kwargs["num_blocks_per_group"] = 1
+
+    apply_group_offloading(target, **offload_kwargs)
     return True
 
 
@@ -1002,10 +1046,16 @@ def encode_prompts_isolated(
         )
         text_encoder.eval()
         if resolved_device == "cuda":
+            # UMT5EncoderModel.forward delegates directly to text_encoder.encoder, whose `.block`
+            # ModuleList contains all 24 transformer blocks (~386 MB each). Offloading `.encoder`
+            # with use_stream=False keeps peak VRAM ~2.5 GB and avoids a 2.1 GB pinned RAM buffer.
             _attach_cuda_execution(
                 text_encoder,
                 estimated_weight_bytes=11_500_000_000,
-                activation_headroom_bytes=1_500_000_000,
+                activation_headroom_bytes=3_000_000_000,
+                offload_type="block_level",
+                use_stream=False,
+                offload_submodule=getattr(text_encoder, "encoder", None),
             )
         else:
             text_encoder.to(torch.device("cpu"))
@@ -1057,7 +1107,12 @@ def encode_image_isolated(
     """Encode conditioning image(s) with local CLIPVisionModelWithProjection and free memory."""
     _preload_cuda_driver()
     import torch
-    from transformers import CLIPProcessor, CLIPVisionModelWithProjection
+    from transformers import CLIPVisionModelWithProjection
+
+    try:
+        from transformers import CLIPImageProcessorPil as _CLIPImageProcessor
+    except ImportError:  # pragma: no cover - older transformers fallback
+        from transformers import CLIPImageProcessor as _CLIPImageProcessor  # type: ignore[no-redef]
 
     model_root = Path(bundle_dir)
     resolved_device = resolve_device(device)
@@ -1078,8 +1133,10 @@ def encode_image_isolated(
 
     image_processor: Any = None
     image_encoder: Any = None
+    inputs: Any = None
+    outputs: Any = None
     try:
-        image_processor = CLIPProcessor.from_pretrained(
+        image_processor = _CLIPImageProcessor.from_pretrained(
             str(model_root),
             subfolder="image_processor",
             local_files_only=True,
@@ -1098,6 +1155,8 @@ def encode_image_isolated(
                 image_encoder,
                 estimated_weight_bytes=1_300_000_000,
                 activation_headroom_bytes=1_000_000_000,
+                offload_type="leaf_level",
+                use_stream=False,
             )
         else:
             image_encoder.to(exec_device)
@@ -1115,8 +1174,7 @@ def encode_image_isolated(
             image_embeds = outputs.hidden_states[-2].to(device="cpu", dtype=torch.float32)
     finally:
         strip_model_hooks(image_encoder)
-        del image_encoder
-        del image_processor
+        del outputs, inputs, image_encoder, image_processor
         release_memory()
 
     return image_embeds
@@ -1163,6 +1221,10 @@ def encode_latents_isolated(
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
 
     vae: Any = None
+    img_tensor: Any = None
+    last_tensor: Any = None
+    video_condition: Any = None
+    enc_out: Any = None
     try:
         vae = AutoencoderKLWan.from_pretrained(
             str(model_root),
@@ -1253,7 +1315,7 @@ def encode_latents_isolated(
         )
     finally:
         strip_model_hooks(vae)
-        del vae
+        del enc_out, video_condition, last_tensor, img_tensor, vae
         release_memory()
 
     return result
@@ -1669,7 +1731,39 @@ def load_video_pipeline(
         pipe.vae.enable_slicing()
 
     if resolved_device == "cuda":
-        pipe.enable_model_cpu_offload()
+        # Use block-level group offloading on transformers so 15–18 GB Q8_0 models never CUDA OOM.
+        tr_bytes = (model_root / spec.transformer_gguf).stat().st_size
+        _attach_cuda_execution(
+            pipe.transformer,
+            estimated_weight_bytes=tr_bytes,
+            activation_headroom_bytes=6 * 1024**3,
+        )
+        if getattr(pipe, "transformer_2", None) is not None and spec.transformer_2_gguf is not None:
+            tr2_bytes = (model_root / spec.transformer_2_gguf).stat().st_size
+            _attach_cuda_execution(
+                pipe.transformer_2,
+                estimated_weight_bytes=tr2_bytes,
+                activation_headroom_bytes=6 * 1024**3,
+            )
+        if getattr(pipe, "vae", None) is not None:
+            pipe.vae.to(torch.device("cuda"))
+        if getattr(pipe, "image_encoder", None) is not None:
+            _attach_cuda_execution(
+                pipe.image_encoder,
+                estimated_weight_bytes=1_300_000_000,
+                activation_headroom_bytes=1_000_000_000,
+                offload_type="leaf_level",
+                use_stream=False,
+            )
+        if getattr(pipe, "text_encoder", None) is not None:
+            _attach_cuda_execution(
+                pipe.text_encoder,
+                estimated_weight_bytes=11_500_000_000,
+                activation_headroom_bytes=3_000_000_000,
+                offload_type="block_level",
+                use_stream=False,
+                offload_submodule=getattr(pipe.text_encoder, "encoder", None),
+            )
     else:
         pipe.to("cpu")
 

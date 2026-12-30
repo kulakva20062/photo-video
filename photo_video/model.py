@@ -9,12 +9,14 @@ import http.client
 import json
 import os
 import re
+import ssl
 import struct
 import sys
 import threading
 import time
 import urllib.error
 import urllib.request
+import zipfile
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -471,6 +473,9 @@ def validate_model_file(
                 magic = fh.read(4)
             if magic != b"GGUF":
                 return False
+        elif suffix == ".pth":
+            if not zipfile.is_zipfile(path):
+                return False
         elif suffix == ".safetensors":
             if actual_size < 10:
                 return False
@@ -526,6 +531,16 @@ def _write_progress(
     stream.flush()
 
 
+def _build_ssl_context() -> ssl.SSLContext:
+    """Build an SSL context using certifi CA bundle when available (fixes standalone uv Python on NixOS)."""
+    try:
+        import certifi
+
+        return ssl.create_default_context(cafile=certifi.where())
+    except ImportError:
+        return ssl.create_default_context()
+
+
 def download_file(
     url: str,
     dest_path: Path,
@@ -571,8 +586,9 @@ def download_file(
                 headers["Range"] = f"bytes={existing_size}-"
 
             req = urllib.request.Request(url, headers=headers)
+            ssl_ctx = _build_ssl_context() if url.lower().startswith("https://") else None
             try:
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                with urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx) as resp:
                     status = getattr(resp, "status", 200)
                     expected_total: int | None = expected_size
 

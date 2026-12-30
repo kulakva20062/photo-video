@@ -47,6 +47,13 @@ class TestAnimatorMocked(unittest.TestCase):
 
             with (
                 mock.patch("photo_video.animator.ensure_model", return_value=root / "bundle"),
+                mock.patch("photo_video.animator.ensure_upscaler", return_value=root / "upscaler.pth"),
+                mock.patch(
+                    "photo_video.animator.upscale_frames_realesrgan",
+                    side_effect=lambda frames, _w, *, target_width, target_height, **_kw: [
+                        f.resize((target_width, target_height)) for f in frames
+                    ],
+                ) as upscale_mock,
                 mock.patch(
                     "photo_video.animator.encode_prompts_isolated",
                     return_value=("pos_emb", "neg_emb"),
@@ -73,6 +80,9 @@ class TestAnimatorMocked(unittest.TestCase):
             self.assertEqual(data[4:8], b"ftyp")
             enc_mock.assert_called_once()
             load_mock.assert_called_once()
+            upscale_mock.assert_called_once()
+            self.assertEqual(upscale_mock.call_args.kwargs["target_width"], 640)
+            self.assertEqual(upscale_mock.call_args.kwargs["target_height"], 360)
             self.assertEqual(len(fake_pipe.calls), 1)
             call = fake_pipe.calls[0]
             self.assertEqual(call["prompt_embeds"], "pos_emb")
@@ -93,6 +103,13 @@ class TestAnimatorMocked(unittest.TestCase):
 
             with (
                 mock.patch("photo_video.animator.ensure_model", return_value=root / "bundle"),
+                mock.patch("photo_video.animator.ensure_upscaler", return_value=root / "upscaler.pth"),
+                mock.patch(
+                    "photo_video.animator.upscale_frames_realesrgan",
+                    side_effect=lambda frames, _w, *, target_width, target_height, **_kw: [
+                        f.resize((target_width, target_height)) for f in frames
+                    ],
+                ),
                 mock.patch(
                     "photo_video.animator.encode_prompts_isolated",
                     return_value=("pos_emb", "neg_emb"),
@@ -113,8 +130,9 @@ class TestAnimatorMocked(unittest.TestCase):
                 )
 
             self.assertEqual(native_fps, 16)
-            # Native loop drops 1 duplicate closing frame: 17 -> 16
+            # Native loop drops 1 duplicate closing frame: 17 -> 16, upscaled back to 320x180
             self.assertEqual(len(frames), 16)
+            self.assertEqual(frames[0].size, (320, 180))
             self.assertIn("last_image", fake_pipe.calls[0])
 
     def test_ti2v_5b_rejects_native_loop_mode(self) -> None:
@@ -142,6 +160,13 @@ class TestAnimatorMocked(unittest.TestCase):
 
             with (
                 mock.patch("photo_video.animator.ensure_model", return_value=root / "bundle"),
+                mock.patch("photo_video.animator.ensure_upscaler", return_value=root / "upscaler.pth"),
+                mock.patch(
+                    "photo_video.animator.upscale_frames_realesrgan",
+                    side_effect=lambda frames, _w, *, target_width, target_height, **_kw: [
+                        f.resize((target_width, target_height)) for f in frames
+                    ],
+                ),
                 mock.patch(
                     "photo_video.animator.encode_prompts_isolated",
                     return_value=(pos_cpu, neg_cpu),

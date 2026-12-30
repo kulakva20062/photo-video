@@ -22,6 +22,7 @@ from .model import (
     ModelError,
     ensure_model,
 )
+from .upscaler import ensure_upscaler
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -351,7 +352,15 @@ def main(
                 progress=not args.quiet,
                 progress_stream=err_stream,
             )
+            upscaler_path = ensure_upscaler(
+                model_dir=args.model_dir,
+                offline=args.offline,
+                force_download=args.force_download,
+                progress=not args.quiet,
+                progress_stream=err_stream,
+            )
             log(f"Модель готова: {bundle_dir}")
+            log(f"Апскейлер готов: {upscaler_path}")
             return 0
 
         image_path = _resolve_image_path(args)

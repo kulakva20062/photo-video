@@ -15,6 +15,7 @@ from .model import (
     get_default_model_dir,
     get_model_spec,
 )
+from .upscaler import UPSCALER_SIZE_BYTES, ensure_upscaler, upscale_frames_realesrgan
 
 __all__ = [
     "DEFAULT_MODEL_NAME",
@@ -24,12 +25,15 @@ __all__ = [
     "ModelDownloadError",
     "ModelError",
     "ModelNotFoundError",
+    "UPSCALER_SIZE_BYTES",
     "WallpaperAnimator",
     "encode_mp4_bytes",
     "ensure_model",
+    "ensure_upscaler",
     "get_default_model_dir",
     "get_model_spec",
     "save_mp4",
+    "upscale_frames_realesrgan",
 ]
 
 __version__ = "0.1.0"

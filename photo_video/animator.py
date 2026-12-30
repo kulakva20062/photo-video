@@ -35,6 +35,7 @@ from .model import (
     load_video_pipeline,
 )
 from .prompt import prepare_prompts
+from .upscaler import ensure_upscaler, upscale_frames_realesrgan
 
 
 class WallpaperAnimator:
@@ -63,6 +64,7 @@ class WallpaperAnimator:
         self.url_base_override = url_base_override
 
         self._bundle_dir: Path | None = None
+        self._upscaler_path: Path | None = None
         self._pipe: Any = None
         self._resolved_device: str | None = None
 
@@ -71,22 +73,39 @@ class WallpaperAnimator:
         return self._bundle_dir
 
     @property
+    def upscaler_path(self) -> Path | None:
+        return self._upscaler_path
+
+    @property
     def resolved_device(self) -> str | None:
         return self._resolved_device
 
     def ensure_downloaded(self) -> Path:
-        """Ensure the selected model bundle exists in the isolated local directory."""
-        if self._bundle_dir is not None:
-            return self._bundle_dir
-        self._bundle_dir = ensure_model(
-            model_name=self.model_name,
-            model_dir=self.model_dir,
-            offline=self.offline,
-            force_download=self.force_download,
-            progress=self.progress,
-            progress_stream=self.progress_stream,
-            url_base_override=self.url_base_override,
-        )
+        """Ensure the selected model bundle and Real-ESRGAN upscaler exist locally."""
+        if self._bundle_dir is None:
+            self._bundle_dir = ensure_model(
+                model_name=self.model_name,
+                model_dir=self.model_dir,
+                offline=self.offline,
+                force_download=self.force_download,
+                progress=self.progress,
+                progress_stream=self.progress_stream,
+                url_base_override=self.url_base_override,
+            )
+        if self._upscaler_path is None:
+            upscaler_url = (
+                f"{self.url_base_override.rstrip('/')}/upscaler/RealESRGAN_x4plus.pth"
+                if self.url_base_override is not None
+                else None
+            )
+            self._upscaler_path = ensure_upscaler(
+                model_dir=self.model_dir,
+                offline=self.offline,
+                force_download=self.force_download,
+                progress=self.progress,
+                progress_stream=self.progress_stream,
+                url_override=upscaler_url,
+            )
         return self._bundle_dir
 
     def _resolve_loop_mode(self, loop_mode: str) -> str:
@@ -233,11 +252,51 @@ class WallpaperAnimator:
 
         raw_frames = result.frames[0] if hasattr(result, "frames") else result[0]
         frames = normalize_frames(raw_frames)
-        looped = apply_loop_mode(
-            frames,
-            loop_mode=resolved_loop,
-            crossfade_frames=crossfade_frames,
-        )
+
+        # Free diffusion pipeline before neural upscaling to keep peak VRAM/RAM minimal.
+        self._release_pipeline()
+
+        # Upscale back to the original photo's resolution using Real-ESRGAN x4plus.
+        # For pingpong, upscale unique frames first before mirroring (2x faster, exact symmetry).
+        # For crossfade/native, loop first so fewer frames are upscaled and seams are sharpened.
+        out_w, out_h = pil_image.size
+        needs_upscale = out_w > target_w or out_h > target_h
+
+        if resolved_loop == "pingpong":
+            if needs_upscale:
+                assert self._upscaler_path is not None
+                frames = upscale_frames_realesrgan(
+                    frames,
+                    self._upscaler_path,
+                    target_width=out_w,
+                    target_height=out_h,
+                    device=self.device,
+                    progress=self.progress,
+                    progress_stream=self.progress_stream,
+                )
+            looped = apply_loop_mode(
+                frames,
+                loop_mode=resolved_loop,
+                crossfade_frames=crossfade_frames,
+            )
+        else:
+            looped = apply_loop_mode(
+                frames,
+                loop_mode=resolved_loop,
+                crossfade_frames=crossfade_frames,
+            )
+            if needs_upscale:
+                assert self._upscaler_path is not None
+                looped = upscale_frames_realesrgan(
+                    looped,
+                    self._upscaler_path,
+                    target_width=out_w,
+                    target_height=out_h,
+                    device=self.device,
+                    progress=self.progress,
+                    progress_stream=self.progress_stream,
+                )
+
         return looped, self.spec.native_fps
 
     def animate_to_mp4_bytes(

@@ -875,6 +875,27 @@ def encode_prompts_isolated(
     return prompt_embeds, negative_prompt_embeds
 
 
+def _ensure_gguf_max_dims(min_dims: int = 8) -> None:
+    """Allow GGUFReader to load 5D Conv3D tensors (e.g. Wan patch_embedding) on newer gguf versions."""
+    try:
+        import gguf.gguf_reader as gguf_reader
+    except ImportError:
+        return
+
+    current = getattr(gguf_reader, "GGML_MAX_DIMS", None)
+    if isinstance(current, int):
+        gguf_reader.GGML_MAX_DIMS = max(current, min_dims)
+
+    try:
+        import gguf.constants as gguf_constants
+    except ImportError:
+        return
+
+    const_current = getattr(gguf_constants, "GGML_MAX_DIMS", None)
+    if isinstance(const_current, int):
+        gguf_constants.GGML_MAX_DIMS = max(const_current, min_dims)
+
+
 def load_video_pipeline(
     bundle_dir: Path | str,
     spec: ModelSpec,
@@ -902,6 +923,7 @@ def load_video_pipeline(
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
 
+    _ensure_gguf_max_dims(8)
     gguf_config = GGUFQuantizationConfig(compute_dtype=compute_dtype)
 
     transformer = WanTransformer3DModel.from_single_file(

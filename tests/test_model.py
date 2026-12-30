@@ -194,6 +194,47 @@ class TestModelRegistryAndValidation(unittest.TestCase):
             self.assertNotIn("site-packages", str(resolved))
             self.assertEqual(resolved, (xdg_tmp / "photo-video" / "models").resolve())
 
+    def test_ensure_gguf_max_dims_raises_limit_safely(self) -> None:
+        import sys
+        import types
+
+        fake_gguf = types.ModuleType("gguf")
+        fake_reader = types.ModuleType("gguf.gguf_reader")
+        fake_constants = types.ModuleType("gguf.constants")
+        fake_reader.GGML_MAX_DIMS = 4  # type: ignore[attr-defined]
+        fake_constants.GGML_MAX_DIMS = 4  # type: ignore[attr-defined]
+
+        with mock.patch.dict(
+            sys.modules,
+            {
+                "gguf": fake_gguf,
+                "gguf.gguf_reader": fake_reader,
+                "gguf.constants": fake_constants,
+            },
+        ):
+            model_mod._ensure_gguf_max_dims(8)
+            self.assertEqual(fake_reader.GGML_MAX_DIMS, 8)
+            self.assertEqual(fake_constants.GGML_MAX_DIMS, 8)
+
+            # Never lowers an already-higher limit
+            fake_reader.GGML_MAX_DIMS = 16  # type: ignore[attr-defined]
+            model_mod._ensure_gguf_max_dims(8)
+            self.assertEqual(fake_reader.GGML_MAX_DIMS, 16)
+
+        # Works cleanly even when GGML_MAX_DIMS is absent on older/other gguf versions
+        fake_reader_no_attr = types.ModuleType("gguf.gguf_reader")
+        fake_const_no_attr = types.ModuleType("gguf.constants")
+        with mock.patch.dict(
+            sys.modules,
+            {
+                "gguf": fake_gguf,
+                "gguf.gguf_reader": fake_reader_no_attr,
+                "gguf.constants": fake_const_no_attr,
+            },
+        ):
+            model_mod._ensure_gguf_max_dims(8)
+            self.assertFalse(hasattr(fake_reader_no_attr, "GGML_MAX_DIMS"))
+
 
 class TestAutonomousDownload(unittest.TestCase):
     def _make_mini_spec(self, files: dict[str, bytes]) -> ModelSpec:

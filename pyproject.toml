@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "photo-video"
+version = "0.1.0"
+description = "Autonomous photo-to-GIF wallpaper animator CLI utility powered by Wan 2.2 / Wan 2.1"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "accelerate>=1.2.0",
+    "diffusers>=0.35.0",
+    "ftfy>=6.2.0",
+    "gguf>=0.14.0",
+    "numpy>=1.26.0",
+    "pillow>=10.0.0",
+    "protobuf>=4.25.0",
+    "safetensors>=0.4.5",
+    "sentencepiece>=0.2.0",
+    "torch>=2.5.0",
+    "transformers>=4.49.0",
+]
+
+[project.scripts]
+photo-video = "photo_video.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["photo_video*"]

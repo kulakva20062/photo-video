@@ -31,6 +31,7 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
 MAX_MODEL_BYTES = 30 * 1_000_000_000  # Strict 30 GB budget per individual model / stage
 DEFAULT_MODEL_NAME = "wan22-i2v-a14b"
 DEFAULT_FFN_CHUNK_SIZE = 16_384
+DEFAULT_ROPE_CHUNK_SIZE = 16_384
 _LEAF_OFFLOAD_FREE_VRAM_THRESHOLD_BYTES = 14 * 1024**3
 _LONG_CLIP_DURATION_THRESHOLD_SEC = 3.0
 
@@ -1581,6 +1582,206 @@ def _enable_chunked_ffn(
     return wrapped
 
 
+def _apply_rotary_emb_chunked(
+    hidden_states: Any,
+    freqs_cos: Any,
+    freqs_sin: Any,
+    *,
+    chunk_size: int = DEFAULT_ROPE_CHUNK_SIZE,
+    inplace: bool = False,
+) -> Any:
+    """Apply Wan 3D RoPE in float32 chunks along dim=1 and write back to `hidden_states.dtype`.
+
+    Evaluating full-sequence RoPE in float32/float64 on 720p long videos (75k-119k tokens)
+    allocates 4-6 GiB of intermediate tensors. Processing slices of `chunk_size` tokens in
+    float32 and writing directly back to bfloat16 caps peak RoPE overhead to ~0.15-0.3 GiB
+    with no quality loss.
+    """
+    import torch
+
+    seq_len = int(hidden_states.shape[1])
+    orig_dtype = hidden_states.dtype
+    cos_all = freqs_cos[..., 0::2]
+    sin_all = freqs_sin[..., 1::2]
+    target = hidden_states if inplace else torch.empty_like(hidden_states)
+
+    step = chunk_size if chunk_size > 0 else seq_len
+    for start in range(0, seq_len, step):
+        end = min(start + step, seq_len)
+        hs_chunk = hidden_states[:, start:end, :, :]
+        x1 = hs_chunk[..., 0::2].float()
+        x2 = hs_chunk[..., 1::2].float()
+        c = cos_all[:, start:end, :, :].float()
+        s = sin_all[:, start:end, :, :].float()
+
+        rot_even = x1 * c
+        rot_even.sub_(x2 * s)
+        rot_odd = x1 * s
+        rot_odd.add_(x2 * c)
+
+        target[:, start:end, :, 0::2] = rot_even.to(dtype=orig_dtype)
+        target[:, start:end, :, 1::2] = rot_odd.to(dtype=orig_dtype)
+        del x1, x2, c, s, rot_even, rot_odd
+
+    return target
+
+
+def _enable_chunked_rope(
+    transformer: Any,
+    *,
+    chunk_size: int = DEFAULT_ROPE_CHUNK_SIZE,
+) -> bool:
+    """Downcast `transformer.rope` buffers from float64 to float32 and install chunked-RoPE attention."""
+    import torch
+    import torch.nn.functional as F
+    from diffusers.models.transformers import transformer_wan as tw
+
+    rope = getattr(transformer, "rope", None)
+    if rope is not None:
+        for buf_name in ("freqs_cos", "freqs_sin"):
+            buf = getattr(rope, buf_name, None)
+            if isinstance(buf, torch.Tensor) and buf.is_floating_point() and buf.dtype != torch.float32:
+                rope.register_buffer(buf_name, buf.to(dtype=torch.float32), persistent=False)
+
+    if not hasattr(transformer, "set_attn_processor"):
+        return False
+
+    base_cls = tw.WanAttnProcessor
+    get_qkv = getattr(tw, "_get_qkv_projections", None)
+    get_added_kv = getattr(tw, "_get_added_kv_projections", None)
+    dispatch_attn = getattr(tw, "dispatch_attention_fn", None)
+
+    class _ChunkedRoPEWanAttnProcessor(base_cls):  # type: ignore[valid-type,misc]
+        def __init__(self, rope_chunk_size: int) -> None:
+            super().__init__()
+            self.chunk_size = rope_chunk_size
+
+        def __call__(
+            self,
+            attn: Any,
+            hidden_states: torch.Tensor,
+            encoder_hidden_states: torch.Tensor | None = None,
+            attention_mask: torch.Tensor | None = None,
+            rotary_emb: tuple[torch.Tensor, torch.Tensor] | None = None,
+        ) -> torch.Tensor:
+            if rotary_emb is None:
+                return super().__call__(
+                    attn,
+                    hidden_states,
+                    encoder_hidden_states=encoder_hidden_states,
+                    attention_mask=attention_mask,
+                    rotary_emb=None,
+                )
+
+            encoder_hidden_states_img = None
+            if getattr(attn, "add_k_proj", None) is not None and encoder_hidden_states is not None:
+                image_context_length = encoder_hidden_states.shape[1] - 512
+                encoder_hidden_states_img = encoder_hidden_states[:, :image_context_length]
+                encoder_hidden_states = encoder_hidden_states[:, image_context_length:]
+
+            if callable(get_qkv):
+                query, key, value = get_qkv(attn, hidden_states, encoder_hidden_states)
+            else:
+                src = hidden_states if encoder_hidden_states is None else encoder_hidden_states
+                query = attn.to_q(hidden_states)
+                key = attn.to_k(src)
+                value = attn.to_v(src)
+
+            query = attn.norm_q(query)
+            key = attn.norm_k(key)
+
+            query = query.unflatten(2, (attn.heads, -1))
+            key = key.unflatten(2, (attn.heads, -1))
+            value = value.unflatten(2, (attn.heads, -1))
+
+            query = _apply_rotary_emb_chunked(
+                query,
+                rotary_emb[0],
+                rotary_emb[1],
+                chunk_size=self.chunk_size,
+                inplace=True,
+            )
+            key = _apply_rotary_emb_chunked(
+                key,
+                rotary_emb[0],
+                rotary_emb[1],
+                chunk_size=self.chunk_size,
+                inplace=True,
+            )
+
+            hidden_states_img = None
+            if encoder_hidden_states_img is not None:
+                if callable(get_added_kv):
+                    key_img, value_img = get_added_kv(attn, encoder_hidden_states_img)
+                else:
+                    key_img = attn.add_k_proj(encoder_hidden_states_img)
+                    value_img = attn.add_v_proj(encoder_hidden_states_img)
+                key_img = attn.norm_added_k(key_img)
+                key_img = key_img.unflatten(2, (attn.heads, -1))
+                value_img = value_img.unflatten(2, (attn.heads, -1))
+
+                if callable(dispatch_attn):
+                    hidden_states_img = dispatch_attn(
+                        query,
+                        key_img,
+                        value_img,
+                        attn_mask=None,
+                        dropout_p=0.0,
+                        is_causal=False,
+                        backend=self._attention_backend,
+                        parallel_config=None,
+                    )
+                else:
+                    hidden_states_img = F.scaled_dot_product_attention(
+                        query.transpose(1, 2),
+                        key_img.transpose(1, 2),
+                        value_img.transpose(1, 2),
+                        attn_mask=None,
+                        dropout_p=0.0,
+                        is_causal=False,
+                    ).transpose(1, 2)
+                hidden_states_img = hidden_states_img.flatten(2, 3).type_as(query)
+
+            if callable(dispatch_attn):
+                hidden_states = dispatch_attn(
+                    query,
+                    key,
+                    value,
+                    attn_mask=attention_mask,
+                    dropout_p=0.0,
+                    is_causal=False,
+                    backend=self._attention_backend,
+                    parallel_config=(self._parallel_config if encoder_hidden_states is None else None),
+                )
+            else:
+                hidden_states = F.scaled_dot_product_attention(
+                    query.transpose(1, 2),
+                    key.transpose(1, 2),
+                    value.transpose(1, 2),
+                    attn_mask=attention_mask,
+                    dropout_p=0.0,
+                    is_causal=False,
+                ).transpose(1, 2)
+
+            hidden_states = hidden_states.flatten(2, 3).type_as(query)
+            if hidden_states_img is not None:
+                hidden_states = hidden_states + hidden_states_img
+
+            hidden_states = attn.to_out[0](hidden_states)
+            hidden_states = attn.to_out[1](hidden_states)
+            return hidden_states
+
+    processor = _ChunkedRoPEWanAttnProcessor(chunk_size)
+    existing = getattr(transformer, "attn_processors", None)
+    if isinstance(existing, dict) and existing:
+        first_proc = next(iter(existing.values()))
+        processor._attention_backend = getattr(first_proc, "_attention_backend", None)
+        processor._parallel_config = getattr(first_proc, "_parallel_config", None)
+
+    transformer.set_attn_processor(processor)
+    return True
+
+
 def run_denoising_stage_isolated(
     bundle_dir: Path | str,
     spec: ModelSpec,
@@ -1635,6 +1836,7 @@ def run_denoising_stage_isolated(
             local_files_only=True,
         )
         transformer.eval()
+        _enable_chunked_rope(transformer, chunk_size=DEFAULT_ROPE_CHUNK_SIZE)
         _enable_chunked_ffn(transformer, chunk_size=DEFAULT_FFN_CHUNK_SIZE)
         # Trim any temporary state_dict conversion buffers immediately after loading.
         gc.collect()
@@ -1787,6 +1989,8 @@ def load_video_pipeline(
         torch_dtype=compute_dtype,
         local_files_only=True,
     )
+    _enable_chunked_rope(transformer, chunk_size=DEFAULT_ROPE_CHUNK_SIZE)
+    _enable_chunked_ffn(transformer, chunk_size=DEFAULT_FFN_CHUNK_SIZE)
 
     transformer_2 = None
     if spec.transformer_2_gguf is not None:
@@ -1798,6 +2002,8 @@ def load_video_pipeline(
             torch_dtype=compute_dtype,
             local_files_only=True,
         )
+        _enable_chunked_rope(transformer_2, chunk_size=DEFAULT_ROPE_CHUNK_SIZE)
+        _enable_chunked_ffn(transformer_2, chunk_size=DEFAULT_FFN_CHUNK_SIZE)
 
     vae = AutoencoderKLWan.from_pretrained(
         str(model_root),

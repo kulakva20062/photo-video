@@ -938,6 +938,66 @@ class TestModelRegistryAndValidation(unittest.TestCase):
         self.assertFalse(getattr(tr.blocks[0].ffn, "_photo_video_chunked_ffn", False))
         self.assertNotIn("forward", tr.blocks[0].ffn.__dict__)
 
+    def test_chunked_rope_casts_freqs_to_float32_and_matches_wan_attn_processor(self) -> None:
+        import torch
+        from diffusers import WanTransformer3DModel
+
+        torch.manual_seed(123)
+        tr = WanTransformer3DModel(
+            patch_size=(1, 2, 2),
+            num_attention_heads=2,
+            attention_head_dim=12,
+            in_channels=12,
+            out_channels=4,
+            text_dim=16,
+            freq_dim=16,
+            ffn_dim=32,
+            num_layers=2,
+            cross_attn_norm=True,
+            qk_norm="rms_norm_across_heads",
+            eps=1e-6,
+            image_dim=None,
+            added_kv_proj_dim=None,
+            rope_max_seq_len=256,
+        ).eval()
+
+        # Simulate float64 RoPE buffers (as produced by diffusers on CUDA/CPU)
+        tr.rope.register_buffer("freqs_cos", tr.rope.freqs_cos.to(dtype=torch.float64), persistent=False)
+        tr.rope.register_buffer("freqs_sin", tr.rope.freqs_sin.to(dtype=torch.float64), persistent=False)
+        self.assertEqual(tr.rope.freqs_cos.dtype, torch.float64)
+        self.assertEqual(tr.rope.freqs_sin.dtype, torch.float64)
+
+        sample = torch.randn(1, 12, 3, 8, 8)
+        timestep = torch.tensor([500.0])
+        enc = torch.randn(1, 6, 16)
+
+        with torch.inference_mode():
+            ref_fp32 = tr(hidden_states=sample, timestep=timestep, encoder_hidden_states=enc, return_dict=False)[0]
+
+        installed = model_mod._enable_chunked_rope(tr, chunk_size=10)
+        self.assertTrue(installed)
+        self.assertEqual(tr.rope.freqs_cos.dtype, torch.float32)
+        self.assertEqual(tr.rope.freqs_sin.dtype, torch.float32)
+        self.assertEqual(getattr(tr.blocks[0].attn1.processor, "chunk_size", None), 10)
+
+        with torch.inference_mode():
+            chunked_fp32 = tr(hidden_states=sample, timestep=timestep, encoder_hidden_states=enc, return_dict=False)[0]
+
+        self.assertLessEqual((chunked_fp32 - ref_fp32).abs().max().item(), 1e-5)
+
+        # Verify direct chunked helper preserves bfloat16 output dtype and matches fp32 reference
+        q_bf16 = torch.randn(1, 37, 2, 12, dtype=torch.bfloat16)
+        cos_f32 = torch.randn(1, 37, 1, 12, dtype=torch.float32)
+        sin_f32 = torch.randn(1, 37, 1, 12, dtype=torch.float32)
+        x1, x2 = q_bf16.float().unflatten(-1, (-1, 2)).unbind(-1)
+        ref_rot = torch.empty_like(q_bf16)
+        ref_rot[..., 0::2] = (x1 * cos_f32[..., 0::2] - x2 * sin_f32[..., 1::2]).to(dtype=torch.bfloat16)
+        ref_rot[..., 1::2] = (x1 * sin_f32[..., 1::2] + x2 * cos_f32[..., 0::2]).to(dtype=torch.bfloat16)
+
+        got_rot = model_mod._apply_rotary_emb_chunked(q_bf16, cos_f32, sin_f32, chunk_size=10, inplace=False)
+        self.assertEqual(got_rot.dtype, torch.bfloat16)
+        self.assertEqual((got_rot - ref_rot).abs().max().item(), 0.0)
+
     def test_run_denoising_stage_passes_use_stream_false_and_adaptive_offload(self) -> None:
         import diffusers
         import torch
@@ -966,7 +1026,13 @@ class TestModelRegistryAndValidation(unittest.TestCase):
 
         def _fake_attach(mod: object, **kwargs: object) -> bool:
             attach_calls.append(dict(kwargs))
-            # Verify chunked FFN was already installed on the transformer
+            # Verify chunked RoPE (float32 freqs + processor) and chunked FFN were installed
+            self.assertEqual(tr.rope.freqs_cos.dtype, torch.float32)
+            self.assertEqual(tr.rope.freqs_sin.dtype, torch.float32)
+            self.assertEqual(
+                getattr(tr.blocks[0].attn1.processor, "chunk_size", None),
+                model_mod.DEFAULT_ROPE_CHUNK_SIZE,
+            )
             self.assertTrue(getattr(tr.blocks[0].ffn, "_photo_video_chunked_ffn", False))
             return True
 
@@ -1040,7 +1106,10 @@ class TestModelRegistryAndValidation(unittest.TestCase):
             rope_max_seq_len=128,
         ).to(dtype=torch.bfloat16).eval()
 
-        # Enable chunked FFN (small chunk_size=4 to exercise multi-chunk path) + leaf_level use_stream=False
+        # Enable chunked RoPE + chunked FFN (small chunk_size=4 to exercise multi-chunk path) + leaf_level
+        self.assertTrue(model_mod._enable_chunked_rope(tr, chunk_size=4))
+        self.assertEqual(tr.rope.freqs_cos.dtype, torch.float32)
+        self.assertEqual(tr.rope.freqs_sin.dtype, torch.float32)
         self.assertEqual(model_mod._enable_chunked_ffn(tr, chunk_size=4), 2)
         used_offload = model_mod._attach_cuda_execution(
             tr,

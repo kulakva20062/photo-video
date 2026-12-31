@@ -1,4 +1,4 @@
-"""Autonomous photo-to-MP4 wallpaper animator powered by Wan 2.2 / Wan 2.1."""
+"""Autonomous photo-to-MP4 wallpaper animator powered by Wan 2.2 / Wan 2.1 / LTX-2.5."""
 
 from __future__ import annotations
 
@@ -10,6 +10,18 @@ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 os.environ.setdefault("USE_HUB_KERNELS", "NO")
 
 from .animator import WallpaperAnimator
+from .interpolator import (
+    DEFAULT_INTERPOLATOR,
+    RIFE_REGISTRY,
+    RIFE_V425_SIZE_BYTES,
+    RIFE_V426_SIZE_BYTES,
+    SUPPORTED_INTERPOLATORS,
+    RifeSpec,
+    ensure_interpolator,
+    get_rife_spec,
+    interpolate_frames_rife,
+    is_rife_interpolator,
+)
 from .media import MediaError, encode_mp4_bytes, save_mp4
 from .model import (
     DEFAULT_MODEL_NAME,
@@ -44,6 +56,7 @@ from .upscaler import UPSCALER_SIZE_BYTES, ensure_upscaler, upscale_frames_reale
 
 __all__ = [
     "DEFAULT_AUTO_WALLPAPER_SYSTEM_PROMPT",
+    "DEFAULT_INTERPOLATOR",
     "DEFAULT_MODEL_NAME",
     "DEFAULT_NEGATIVE_PROMPT",
     "DEFAULT_PROMPT_MODE",
@@ -52,22 +65,31 @@ __all__ = [
     "MAX_MODEL_BYTES",
     "MODEL_REGISTRY",
     "REWRITER_REGISTRY",
+    "RIFE_REGISTRY",
+    "RIFE_V425_SIZE_BYTES",
+    "RIFE_V426_SIZE_BYTES",
+    "SUPPORTED_INTERPOLATORS",
     "SUPPORTED_PROMPT_MODES",
     "MediaError",
     "ModelDownloadError",
     "ModelError",
     "ModelNotFoundError",
     "RewriterSpec",
+    "RifeSpec",
     "UPSCALER_SIZE_BYTES",
     "WallpaperAnimator",
     "build_wallpaper_system_prompt",
     "encode_mp4_bytes",
+    "ensure_interpolator",
     "ensure_model",
     "ensure_rewriter",
     "ensure_upscaler",
     "get_default_model_dir",
     "get_model_spec",
     "get_rewriter_spec",
+    "get_rife_spec",
+    "interpolate_frames_rife",
+    "is_rife_interpolator",
     "prepare_prompts",
     "release_memory",
     "rewrite_prompt_isolated",

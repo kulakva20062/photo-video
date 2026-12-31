@@ -45,6 +45,8 @@ _WAN21_FLF2V_REPO = "Wan-AI/Wan2.1-FLF2V-14B-720P-Diffusers"
 _WAN22_I2V_GGUF_REPO = "QuantStack/Wan2.2-I2V-A14B-GGUF"
 _WAN22_TI2V_GGUF_REPO = "QuantStack/Wan2.2-TI2V-5B-GGUF"
 _WAN21_FLF2V_GGUF_REPO = "city96/Wan2.1-FLF2V-14B-720P-gguf"
+_LTX25_DIFFUSERS_REPO = "unsloth/LTX-2.5-FP8"
+_LTX25_GGUF_REPO = "unsloth/LTX-2.5-GGUF"
 
 _CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$")
 _USER_AGENT = "photo-video/0.1.0"
@@ -87,6 +89,10 @@ class ModelSpec:
     default_guidance_scale_2: float | None
     spatial_multiple: int
     default_max_area: int
+    family: str = "wan"
+    frame_stride: int = 4
+    supports_variable_fps: bool = False
+    max_native_fps: int | None = None
 
     @property
     def total_size_bytes(self) -> int:
@@ -399,6 +405,140 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
         spatial_multiple=32,
         default_max_area=1280 * 704,
     ),
+    "ltx-2.5": ModelSpec(
+        name="ltx-2.5",
+        title="LTX-2.5 22B (Q8_0, 720p, переменный реальный FPS)",
+        description=(
+            "Флагманская 22B DiT-модель Lightricks в Q8_0 (22.78 ГБ) с энкодером Gemma4-12B (23.95 ГБ), "
+            "коннекторами (6.34 ГБ), нативным циклом first=last и прямой генерацией с реальной частотой кадров "
+            "(24/25/30/48/50/60 fps через --fps или --native-fps) с поэтапной очисткой памяти."
+        ),
+        files=(
+            ModelFileSpec(
+                "model_index.json",
+                _hf_url(_LTX25_DIFFUSERS_REPO, "model_index.json"),
+                971,
+            ),
+            ModelFileSpec(
+                "scheduler/scheduler_config.json",
+                _hf_url(_LTX25_DIFFUSERS_REPO, "scheduler/scheduler_config.json"),
+                489,
+            ),
+            ModelFileSpec(
+                "text_encoder/config.json",
+                _hf_url(_LTX25_DIFFUSERS_REPO, "text_encoder/config.json"),
+                4_594,
+            ),
+            ModelFileSpec(
+                "text_encoder/generation_config.json",
+                _hf_url(_LTX25_DIFFUSERS_REPO, "text_encoder/generation_config.json"),
+                255,
+            ),
+            ModelFileSpec(
+                "text_encoder/model.safetensors.index.json",
+                _hf_url(_LTX25_DIFFUSERS_REPO, "text_encoder/model.safetensors.index.json"),
+                66_306,
+            ),
+            ModelFileSpec(
+                "text_encoder/model-00001-of-00005.safetensors",
+                _hf_url(_LTX25_DIFFUSERS_REPO, "text_encoder/model-00001-of-00005.safetensors"),
+                4_961_189_118,
+            ),
+            ModelFileSpec(
+                "text_encoder/model-00002-of-00005.safetensors",
+                _hf_url(_LTX25_DIFFUSERS_REPO, "text_encoder/model-00002-of-00005.safetensors"),
+                4_966_688_198,
+            ),
+            ModelFileSpec(
+                "text_encoder/model-00003-of-00005.safetensors",
+                _hf_url(_LTX25_DIFFUSERS_REPO, "text_encoder/model-00003-of-00005.safetensors"),
+                4_884_113_678,
+            ),
+            ModelFileSpec(
+                "text_encoder/model-00004-of-00005.safetensors",
+                _hf_url(_LTX25_DIFFUSERS_REPO, "text_encoder/model-00004-of-00005.safetensors"),
+                4_986_341_908,
+            ),
+            ModelFileSpec(
+                "text_encoder/model-00005-of-00005.safetensors",
+                _hf_url(_LTX25_DIFFUSERS_REPO, "text_encoder/model-00005-of-00005.safetensors"),
+                4_121_215_522,
+            ),
+            ModelFileSpec(
+                "tokenizer/chat_template.jinja",
+                _hf_url(_LTX25_DIFFUSERS_REPO, "tokenizer/chat_template.jinja"),
+                18_683,
+            ),
+            ModelFileSpec(
+                "tokenizer/tokenizer.json",
+                _hf_url(_LTX25_DIFFUSERS_REPO, "tokenizer/tokenizer.json"),
+                32_169_626,
+            ),
+            ModelFileSpec(
+                "tokenizer/tokenizer_config.json",
+                _hf_url(_LTX25_DIFFUSERS_REPO, "tokenizer/tokenizer_config.json"),
+                3_735,
+            ),
+            ModelFileSpec(
+                "connectors/config.json",
+                _hf_url(_LTX25_DIFFUSERS_REPO, "connectors/config.json"),
+                817,
+            ),
+            ModelFileSpec(
+                "connectors/diffusion_pytorch_model.safetensors.index.json",
+                _hf_url(_LTX25_DIFFUSERS_REPO, "connectors/diffusion_pytorch_model.safetensors.index.json"),
+                30_629,
+            ),
+            ModelFileSpec(
+                "connectors/diffusion_pytorch_model-00001-of-00002.safetensors",
+                _hf_url(_LTX25_DIFFUSERS_REPO, "connectors/diffusion_pytorch_model-00001-of-00002.safetensors"),
+                4_999_998_520,
+            ),
+            ModelFileSpec(
+                "connectors/diffusion_pytorch_model-00002-of-00002.safetensors",
+                _hf_url(_LTX25_DIFFUSERS_REPO, "connectors/diffusion_pytorch_model-00002-of-00002.safetensors"),
+                1_344_490_576,
+            ),
+            ModelFileSpec(
+                "transformer/config.json",
+                _hf_url(_LTX25_DIFFUSERS_REPO, "transformer/config.json"),
+                1_440,
+            ),
+            ModelFileSpec(
+                "transformer/model.gguf",
+                _hf_url(_LTX25_GGUF_REPO, "ltx-2.5-22b-dev-Q8_0.gguf"),
+                22_779_666_816,
+            ),
+            ModelFileSpec(
+                "vae/config.json",
+                _hf_url(_LTX25_DIFFUSERS_REPO, "vae/config.json"),
+                1_480,
+            ),
+            ModelFileSpec(
+                "vae/diffusion_pytorch_model.safetensors",
+                _hf_url(_LTX25_DIFFUSERS_REPO, "vae/diffusion_pytorch_model.safetensors"),
+                1_452_233_194,
+            ),
+        ),
+        transformer_gguf="transformer/model.gguf",
+        transformer_2_gguf=None,
+        has_image_encoder=False,
+        expand_timesteps=False,
+        boundary_ratio=None,
+        supports_native_loop=True,
+        default_loop_mode="native",
+        native_fps=24,
+        default_frames=97,
+        default_steps=30,
+        default_guidance_scale=3.0,
+        default_guidance_scale_2=None,
+        spatial_multiple=32,
+        default_max_area=1280 * 704,
+        family="ltx25",
+        frame_stride=8,
+        supports_variable_fps=True,
+        max_native_fps=60,
+    ),
 }
 
 
@@ -507,7 +647,7 @@ def validate_model_file(
                 magic = fh.read(4)
             if magic != b"GGUF":
                 return False
-        elif suffix == ".pth":
+        elif suffix in (".pth", ".pkl"):
             if not zipfile.is_zipfile(path):
                 return False
         elif suffix == ".safetensors":

@@ -1,4 +1,4 @@
-"""High-level autonomous wallpaper animator built on Wan 2.2 / Wan 2.1."""
+"""High-level autonomous wallpaper animator built on Wan 2.2 / Wan 2.1 / LTX-2.5."""
 
 from __future__ import annotations
 
@@ -8,6 +8,20 @@ from typing import Any, BinaryIO, TextIO
 
 from PIL import Image
 
+from .interpolator import (
+    DEFAULT_INTERPOLATOR,
+    SUPPORTED_INTERPOLATORS,
+    ensure_interpolator,
+    get_rife_spec,
+    is_rife_interpolator,
+)
+from .ltx25 import (
+    decode_ltx25_latents_isolated,
+    encode_ltx25_gemma_isolated,
+    encode_ltx25_latents_isolated,
+    project_ltx25_connectors_isolated,
+    run_ltx25_denoising_isolated,
+)
 from .media import (
     DEFAULT_CRF,
     DEFAULT_VIDEO_CODEC,
@@ -102,6 +116,7 @@ class WallpaperAnimator:
         self._bundle_dir: Path | None = None
         self._upscaler_path: Path | None = None
         self._rewriter_dir: Path | None = None
+        self._interpolator_paths: dict[str, Path] = {}
         self._resolved_device: str | None = None
         self._last_resolved_prompt: str | None = None
 
@@ -131,8 +146,68 @@ class WallpaperAnimator:
             stream.write(message + "\n")
             stream.flush()
 
-    def ensure_downloaded(self, *, include_rewriter: bool | None = None) -> Path:
-        """Ensure the selected model bundle, Real-ESRGAN upscaler, and (if needed) VLM rewriter exist locally."""
+    def ensure_interpolator_downloaded(self, interpolator: str = "rife") -> Path:
+        """Ensure the requested RIFE neural interpolator weights exist locally."""
+        rspec = get_rife_spec(interpolator)
+        cached = self._interpolator_paths.get(rspec.name)
+        if cached is not None:
+            return cached
+        rife_url = (
+            f"{self.url_base_override.rstrip('/')}/interpolator/{rspec.filename}"
+            if self.url_base_override is not None
+            else None
+        )
+        path = ensure_interpolator(
+            method=rspec.name,
+            model_dir=self.model_dir,
+            offline=self.offline,
+            force_download=self.force_download,
+            progress=self.progress,
+            progress_stream=self.progress_stream,
+            url_override=rife_url,
+        )
+        self._interpolator_paths[rspec.name] = path
+        return path
+
+    def resolve_generation_fps(
+        self,
+        *,
+        fps: int | None = None,
+        native_fps: int | None = None,
+    ) -> int:
+        """Resolve the real frame rate used during video diffusion generation.
+
+        For fixed-FPS models (Wan 2.2 / Wan 2.1), generation always uses `spec.native_fps`
+        and `--native-fps` is rejected. For variable-FPS models (LTX-2.5), explicit
+        `native_fps` is used directly, or `fps` up to `spec.max_native_fps` (60 fps) is
+        used as the real native frame rate automatically.
+        """
+        if native_fps is not None:
+            if native_fps <= 0:
+                raise ValueError(f"native_fps должен быть положительным, получено {native_fps}")
+            if not self.spec.supports_variable_fps:
+                raise ValueError(
+                    f"Модель '{self.spec.name}' имеет фиксированную нативную частоту {self.spec.native_fps} fps "
+                    "и не поддерживает --native-fps. Для выбора реальной частоты кадров используйте --model ltx-2.5."
+                )
+            return native_fps
+
+        if fps is not None:
+            if fps <= 0:
+                raise ValueError(f"fps должен быть положительным, получено {fps}")
+            if self.spec.supports_variable_fps:
+                cap = self.spec.max_native_fps
+                return min(fps, cap) if cap is not None else fps
+
+        return self.spec.native_fps
+
+    def ensure_downloaded(
+        self,
+        *,
+        include_rewriter: bool | None = None,
+        interpolator: str | None = None,
+    ) -> Path:
+        """Ensure the selected model bundle, Real-ESRGAN upscaler, and optional rewriter/RIFE exist locally."""
         if self._bundle_dir is None:
             self._bundle_dir = ensure_model(
                 model_name=self.model_name,
@@ -168,6 +243,8 @@ class WallpaperAnimator:
                 progress_stream=self.progress_stream,
                 url_base_override=self.url_base_override,
             )
+        if interpolator is not None and is_rife_interpolator(interpolator):
+            self.ensure_interpolator_downloaded(interpolator)
         return self._bundle_dir
 
     def _resolve_loop_mode(self, loop_mode: str) -> str:
@@ -181,7 +258,7 @@ class WallpaperAnimator:
         if loop_mode == "native" and not self.spec.supports_native_loop:
             raise ValueError(
                 f"Модель '{self.spec.name}' не поддерживает нативный цикл (--loop native). "
-                "Используйте --loop crossfade, --loop pingpong или выберите --model wan22-i2v-a14b / wan21-flf2v-14b."
+                "Используйте --loop crossfade, --loop pingpong или выберите --model wan22-i2v-a14b / wan21-flf2v-14b / ltx-2.5."
             )
         return loop_mode
 
@@ -220,6 +297,7 @@ class WallpaperAnimator:
         seed: int | None = None,
         loop_mode: str = "auto",
         crossfade_frames: int | None = None,
+        native_fps: int | None = None,
     ) -> tuple[list[Image.Image], int]:
         """Generate animated RGB frames from `image` and `prompt` using isolated model stages.
 
@@ -227,6 +305,7 @@ class WallpaperAnimator:
         CUDA cache/IPC, and Linux glibc heap via malloc_trim) is thoroughly cleared between stages.
         """
         resolved_loop = self._resolve_loop_mode(loop_mode)
+        generation_fps = self.resolve_generation_fps(native_fps=native_fps)
         resolved_prompt_mode = self._resolve_prompt_mode(prompt_mode, enhance_prompt)
         if resolved_prompt_mode == "raw" and system_prompt is not None:
             raise ValueError(
@@ -266,8 +345,14 @@ class WallpaperAnimator:
         prepared_image = prepare_photo_for_model(pil_image, target_w, target_h)
         last_image = prepared_image if resolved_loop == "native" else None
 
-        requested_frames = num_frames if num_frames is not None else self.spec.default_frames
-        resolved_frames = normalize_frame_count(requested_frames)
+        if num_frames is not None:
+            requested_frames = num_frames
+        elif self.spec.supports_variable_fps and generation_fps != self.spec.native_fps:
+            default_duration = (self.spec.default_frames - 1) / float(self.spec.native_fps)
+            requested_frames = max(9, int(round(default_duration * generation_fps)) + 1)
+        else:
+            requested_frames = self.spec.default_frames
+        resolved_frames = normalize_frame_count(requested_frames, stride=self.spec.frame_stride)
 
         steps = num_inference_steps if num_inference_steps is not None else self.spec.default_steps
         if steps <= 0:
@@ -318,80 +403,223 @@ class WallpaperAnimator:
         if seed is not None:
             generator = torch.Generator(device="cpu").manual_seed(seed)
 
-        # Stage 1: Isolated text encoding (UMT5-XXL, 11.38 GB) -> freed immediately after.
         loop_note = ", нативный цикл first=last" if resolved_loop == "native" else ""
-        self._log_stage(
-            f"Этап 1: Кодирование промпта (UMT5-XXL, {target_w}x{target_h}, {resolved_frames} кадров{loop_note})..."
-        )
-        prompt_embeds, negative_prompt_embeds = encode_prompts_isolated(
-            bundle,
-            pos_prompt,
-            neg_prompt,
-            device=self._resolved_device,
-        )
-
-        # Stage 2 (optional): Isolated CLIP image encoding (Wan 2.1 FLF2V, 1.26 GB) -> freed immediately.
-        image_embeds: Any = None
-        if self.spec.has_image_encoder:
+        if self.spec.family == "ltx25":
+            # Stage 1A: Isolated Gemma4-12B text encoding (23.95 GB) -> freed immediately after.
             self._log_stage(
-                "Этап 2: Кодирование первого и последнего кадра (CLIP-ViT-H, first=last)..."
-                if last_image is not None
-                else "Этап 2: Кодирование исходного кадра (CLIP-ViT-H)..."
+                f"Этап 1A: Кодирование промпта LTX-2.5 (Gemma4-12B, {target_w}x{target_h}, "
+                f"{resolved_frames} кадров @ {generation_fps} fps{loop_note})..."
             )
-            image_embeds = encode_image_isolated(
+            pos_h, pos_m, neg_h, neg_m = encode_ltx25_gemma_isolated(
                 bundle,
-                prepared_image,
-                last_image=last_image,
+                pos_prompt,
+                neg_prompt,
                 device=self._resolved_device,
             )
 
-        # Stage 3: Isolated VAE encode (AutoencoderKLWan) -> freed immediately before diffusion.
-        self._log_stage(
-            "Этап 3: Подготовка латентов изображения (VAE encode, first=last)..."
-            if last_image is not None
-            else "Этап 3: Подготовка латентов изображения (VAE encode)..."
-        )
-        encoded = encode_latents_isolated(
-            bundle,
-            self.spec,
-            prepared_image,
-            last_image=last_image,
-            height=target_h,
-            width=target_w,
-            num_frames=resolved_frames,
-            generator=generator,
-            device=self._resolved_device,
-        )
+            # Stage 1B: Isolated LTX-2.5 text connectors (6.34 GB) -> freed immediately after.
+            self._log_stage("Этап 1B: Проекция эмбеддингов LTX-2.5 (LTX2TextConnectors)...")
+            prompt_cond = project_ltx25_connectors_isolated(
+                bundle,
+                pos_h,
+                pos_m,
+                neg_h,
+                neg_m,
+                device=self._resolved_device,
+            )
+            del pos_h, pos_m, neg_h, neg_m
+            release_memory()
 
-        # Prepare lightweight CPU scheduler (preserved seamlessly across MoE HighNoise -> LowNoise).
-        scheduler = load_scheduler(bundle, self.spec, height=target_h, width=target_w)
-        scheduler.set_timesteps(steps, device="cpu")
-        timesteps = list(scheduler.timesteps)
+            # Stage 2: Isolated LTX-2.5 VAE encode (1.45 GB) -> freed immediately before diffusion.
+            self._log_stage(
+                "Этап 2: Подготовка латентов LTX-2.5 (VAE encode, first=last)..."
+                if last_image is not None
+                else "Этап 2: Подготовка латентов LTX-2.5 (VAE encode)..."
+            )
+            ltx_encoded = encode_ltx25_latents_isolated(
+                bundle,
+                prepared_image,
+                last_image=last_image,
+                height=target_h,
+                width=target_w,
+                num_frames=resolved_frames,
+                frame_rate=float(generation_fps),
+                generator=generator,
+                device=self._resolved_device,
+            )
 
-        latents = encoded.latents
-        condition = encoded.condition
-        first_frame_mask = encoded.first_frame_mask
-        latents_mean = encoded.latents_mean
-        latents_std = encoded.latents_std
-        z_dim = encoded.z_dim
-        vae_scale_spatial = encoded.vae_scale_factor_spatial
-        del encoded
+            # Stage 3: Isolated LTX-2.5 22B Q8_0 GGUF denoising (22.78 GB) -> freed immediately after.
+            self._log_stage(
+                f"Этап 3: Генерация видео LTX-2.5 Q8_0 ({steps} шагов, реальный FPS={generation_fps})..."
+            )
+            try:
+                ltx_latents = run_ltx25_denoising_isolated(
+                    bundle,
+                    self.spec,
+                    ltx_encoded,
+                    prompt_cond,
+                    num_inference_steps=steps,
+                    guidance_scale=cfg,
+                    device=self._resolved_device,
+                    progress=self.progress,
+                    progress_stream=self.progress_stream,
+                )
+            except ModelError:
+                raise
+            except Exception as exc:
+                raise ModelError(f"Ошибка генерации анимации LTX-2.5: {exc}") from exc
 
-        # Stage 4: Isolated diffusion denoising (strictly ONE transformer in memory at a time).
-        try:
-            if self.spec.transformer_2_gguf is not None and self.spec.boundary_ratio is not None:
-                boundary_timestep = self.spec.boundary_ratio * scheduler.config.num_train_timesteps
-                high_timesteps = [t for t in timesteps if float(t) >= boundary_timestep]
-                low_timesteps = [t for t in timesteps if float(t) < boundary_timestep]
-                cfg_2 = (
-                    guidance_scale
-                    if guidance_scale is not None
-                    else (self.spec.default_guidance_scale_2 or cfg)
+            lat_mean = ltx_encoded.latents_mean
+            lat_std = ltx_encoded.latents_std
+            lat_f = ltx_encoded.latent_num_frames
+            lat_h = ltx_encoded.latent_height
+            lat_w = ltx_encoded.latent_width
+            vae_spatial = ltx_encoded.vae_spatial_compression
+            vae_scale = ltx_encoded.vae_scaling_factor
+            del prompt_cond, ltx_encoded
+            release_memory()
+
+            # Stage 4: Isolated LTX-2.5 VAE decode (1.45 GB) -> freed immediately before upscaling.
+            self._log_stage("Этап 4: Декодирование кадров LTX-2.5 (VAE decode)...")
+            raw_frames = decode_ltx25_latents_isolated(
+                bundle,
+                ltx_latents,
+                latents_mean=lat_mean,
+                latents_std=lat_std,
+                latent_num_frames=lat_f,
+                latent_height=lat_h,
+                latent_width=lat_w,
+                vae_spatial_compression=vae_spatial,
+                vae_scaling_factor=vae_scale,
+                device=self._resolved_device,
+            )
+            del ltx_latents
+            release_memory()
+        else:
+            # Stage 1: Isolated text encoding (UMT5-XXL, 11.38 GB) -> freed immediately after.
+            self._log_stage(
+                f"Этап 1: Кодирование промпта (UMT5-XXL, {target_w}x{target_h}, {resolved_frames} кадров{loop_note})..."
+            )
+            prompt_embeds, negative_prompt_embeds = encode_prompts_isolated(
+                bundle,
+                pos_prompt,
+                neg_prompt,
+                device=self._resolved_device,
+            )
+
+            # Stage 2 (optional): Isolated CLIP image encoding (Wan 2.1 FLF2V, 1.26 GB) -> freed immediately.
+            image_embeds: Any = None
+            if self.spec.has_image_encoder:
+                self._log_stage(
+                    "Этап 2: Кодирование первого и последнего кадра (CLIP-ViT-H, first=last)..."
+                    if last_image is not None
+                    else "Этап 2: Кодирование исходного кадра (CLIP-ViT-H)..."
+                )
+                image_embeds = encode_image_isolated(
+                    bundle,
+                    prepared_image,
+                    last_image=last_image,
+                    device=self._resolved_device,
                 )
 
-                if high_timesteps:
+            # Stage 3: Isolated VAE encode (AutoencoderKLWan) -> freed immediately before diffusion.
+            self._log_stage(
+                "Этап 3: Подготовка латентов изображения (VAE encode, first=last)..."
+                if last_image is not None
+                else "Этап 3: Подготовка латентов изображения (VAE encode)..."
+            )
+            encoded = encode_latents_isolated(
+                bundle,
+                self.spec,
+                prepared_image,
+                last_image=last_image,
+                height=target_h,
+                width=target_w,
+                num_frames=resolved_frames,
+                generator=generator,
+                device=self._resolved_device,
+            )
+
+            # Prepare lightweight CPU scheduler (preserved seamlessly across MoE HighNoise -> LowNoise).
+            scheduler = load_scheduler(bundle, self.spec, height=target_h, width=target_w)
+            scheduler.set_timesteps(steps, device="cpu")
+            timesteps = list(scheduler.timesteps)
+
+            latents = encoded.latents
+            condition = encoded.condition
+            first_frame_mask = encoded.first_frame_mask
+            latents_mean = encoded.latents_mean
+            latents_std = encoded.latents_std
+            z_dim = encoded.z_dim
+            vae_scale_spatial = encoded.vae_scale_factor_spatial
+            del encoded
+
+            # Stage 4: Isolated diffusion denoising (strictly ONE transformer in memory at a time).
+            try:
+                if self.spec.transformer_2_gguf is not None and self.spec.boundary_ratio is not None:
+                    boundary_timestep = self.spec.boundary_ratio * scheduler.config.num_train_timesteps
+                    high_timesteps = [t for t in timesteps if float(t) >= boundary_timestep]
+                    low_timesteps = [t for t in timesteps if float(t) < boundary_timestep]
+                    cfg_2 = (
+                        guidance_scale
+                        if guidance_scale is not None
+                        else (self.spec.default_guidance_scale_2 or cfg)
+                    )
+
+                    if high_timesteps:
+                        self._log_stage(
+                            f"Этап 4A: Генерация HighNoise-эксперт Q8_0 ({len(high_timesteps)}/{len(timesteps)} шагов)..."
+                        )
+                        latents = run_denoising_stage_isolated(
+                            bundle,
+                            self.spec,
+                            transformer_gguf=self.spec.transformer_gguf,
+                            subfolder="transformer",
+                            latents=latents,
+                            condition=condition,
+                            first_frame_mask=first_frame_mask,
+                            prompt_embeds=prompt_embeds,
+                            negative_prompt_embeds=negative_prompt_embeds,
+                            image_embeds=image_embeds,
+                            scheduler=scheduler,
+                            timesteps=high_timesteps,
+                            guidance_scale=cfg,
+                            device=self._resolved_device,
+                            progress=self.progress,
+                            progress_stream=self.progress_stream,
+                            stage_label="HighNoise",
+                            step_offset=0,
+                            total_steps=len(timesteps),
+                        )
+
+                    if low_timesteps:
+                        self._log_stage(
+                            f"Этап 4B: Генерация LowNoise-эксперт Q8_0 ({len(low_timesteps)}/{len(timesteps)} шагов)..."
+                        )
+                        latents = run_denoising_stage_isolated(
+                            bundle,
+                            self.spec,
+                            transformer_gguf=self.spec.transformer_2_gguf,
+                            subfolder="transformer_2",
+                            latents=latents,
+                            condition=condition,
+                            first_frame_mask=first_frame_mask,
+                            prompt_embeds=prompt_embeds,
+                            negative_prompt_embeds=negative_prompt_embeds,
+                            image_embeds=image_embeds,
+                            scheduler=scheduler,
+                            timesteps=low_timesteps,
+                            guidance_scale=cfg_2,
+                            device=self._resolved_device,
+                            progress=self.progress,
+                            progress_stream=self.progress_stream,
+                            stage_label="LowNoise",
+                            step_offset=len(high_timesteps),
+                            total_steps=len(timesteps),
+                        )
+                else:
                     self._log_stage(
-                        f"Этап 4A: Генерация HighNoise-эксперт Q8_0 ({len(high_timesteps)}/{len(timesteps)} шагов)..."
+                        f"Этап 4: Генерация видео Q8_0 ({len(timesteps)} шагов)..."
                     )
                     latents = run_denoising_stage_isolated(
                         bundle,
@@ -405,93 +633,42 @@ class WallpaperAnimator:
                         negative_prompt_embeds=negative_prompt_embeds,
                         image_embeds=image_embeds,
                         scheduler=scheduler,
-                        timesteps=high_timesteps,
+                        timesteps=timesteps,
                         guidance_scale=cfg,
                         device=self._resolved_device,
                         progress=self.progress,
                         progress_stream=self.progress_stream,
-                        stage_label="HighNoise",
+                        stage_label="Denoise",
                         step_offset=0,
                         total_steps=len(timesteps),
                     )
+            except ModelError:
+                raise
+            except Exception as exc:
+                raise ModelError(f"Ошибка генерации анимации: {exc}") from exc
 
-                if low_timesteps:
-                    self._log_stage(
-                        f"Этап 4B: Генерация LowNoise-эксперт Q8_0 ({len(low_timesteps)}/{len(timesteps)} шагов)..."
-                    )
-                    latents = run_denoising_stage_isolated(
-                        bundle,
-                        self.spec,
-                        transformer_gguf=self.spec.transformer_2_gguf,
-                        subfolder="transformer_2",
-                        latents=latents,
-                        condition=condition,
-                        first_frame_mask=first_frame_mask,
-                        prompt_embeds=prompt_embeds,
-                        negative_prompt_embeds=negative_prompt_embeds,
-                        image_embeds=image_embeds,
-                        scheduler=scheduler,
-                        timesteps=low_timesteps,
-                        guidance_scale=cfg_2,
-                        device=self._resolved_device,
-                        progress=self.progress,
-                        progress_stream=self.progress_stream,
-                        stage_label="LowNoise",
-                        step_offset=len(high_timesteps),
-                        total_steps=len(timesteps),
-                    )
-            else:
-                self._log_stage(
-                    f"Этап 4: Генерация видео Q8_0 ({len(timesteps)} шагов)..."
-                )
-                latents = run_denoising_stage_isolated(
-                    bundle,
-                    self.spec,
-                    transformer_gguf=self.spec.transformer_gguf,
-                    subfolder="transformer",
-                    latents=latents,
-                    condition=condition,
-                    first_frame_mask=first_frame_mask,
-                    prompt_embeds=prompt_embeds,
-                    negative_prompt_embeds=negative_prompt_embeds,
-                    image_embeds=image_embeds,
-                    scheduler=scheduler,
-                    timesteps=timesteps,
-                    guidance_scale=cfg,
-                    device=self._resolved_device,
-                    progress=self.progress,
-                    progress_stream=self.progress_stream,
-                    stage_label="Denoise",
-                    step_offset=0,
-                    total_steps=len(timesteps),
-                )
-        except ModelError:
-            raise
-        except Exception as exc:
-            raise ModelError(f"Ошибка генерации анимации: {exc}") from exc
+            if self.spec.expand_timesteps:
+                assert first_frame_mask is not None
+                latents = (1.0 - first_frame_mask) * condition + first_frame_mask * latents
 
-        if self.spec.expand_timesteps:
-            assert first_frame_mask is not None
-            latents = (1.0 - first_frame_mask) * condition + first_frame_mask * latents
+            # Free all conditioning tensors and scheduler before VAE decode.
+            del prompt_embeds, negative_prompt_embeds, image_embeds
+            del condition, first_frame_mask, scheduler, timesteps
+            release_memory()
 
-        # Free all conditioning tensors and scheduler before VAE decode.
-        del prompt_embeds, negative_prompt_embeds, image_embeds
-        del condition, first_frame_mask, scheduler, timesteps
-        release_memory()
-
-        # Stage 5: Isolated VAE decode -> freed immediately before upscaling.
-        self._log_stage("Этап 5: Декодирование кадров (VAE decode)...")
-        raw_frames = decode_latents_isolated(
-            bundle,
-            latents,
-            latents_mean=latents_mean,
-            latents_std=latents_std,
-            z_dim=z_dim,
-            vae_scale_factor_spatial=vae_scale_spatial,
-            device=self._resolved_device,
-        )
-        del latents
-        release_memory()
+            # Stage 5: Isolated VAE decode -> freed immediately before upscaling.
+            self._log_stage("Этап 5: Декодирование кадров (VAE decode)...")
+            raw_frames = decode_latents_isolated(
+                bundle,
+                latents,
+                latents_mean=latents_mean,
+                latents_std=latents_std,
+                z_dim=z_dim,
+                vae_scale_factor_spatial=vae_scale_spatial,
+                device=self._resolved_device,
+            )
+            del latents
+            release_memory()
 
         frames = normalize_frames(raw_frames)
         del raw_frames
@@ -541,7 +718,7 @@ class WallpaperAnimator:
                     progress_stream=self.progress_stream,
                 )
 
-        return looped, self.spec.native_fps
+        return looped, generation_fps
 
     def animate_to_mp4_bytes(
         self,
@@ -563,7 +740,9 @@ class WallpaperAnimator:
         loop_mode: str = "auto",
         crossfade_frames: int | None = None,
         fps: int | None = None,
+        native_fps: int | None = None,
         interpolate: bool = True,
+        interpolator: str = DEFAULT_INTERPOLATOR,
         video_max_width: int | None = None,
         video_max_height: int | None = None,
         codec: str = DEFAULT_VIDEO_CODEC,
@@ -576,10 +755,29 @@ class WallpaperAnimator:
             )
         if not (0 <= crf <= 51):
             raise ValueError(f"Параметр CRF должен быть в диапазоне 0–51 (получено {crf}).")
-        if fps is not None and fps <= 0:
-            raise ValueError(f"fps должен быть положительным, получено {fps}")
+        if interpolator not in SUPPORTED_INTERPOLATORS:
+            raise ValueError(
+                f"Неподдерживаемый интерполятор {interpolator!r}. "
+                f"Доступны: {', '.join(SUPPORTED_INTERPOLATORS)}"
+            )
+        if not interpolate and is_rife_interpolator(interpolator):
+            raise ValueError(
+                f"Флаг interpolate=False (--no-interpolate) несовместим с interpolator={interpolator!r}."
+            )
 
+        generation_fps = self.resolve_generation_fps(fps=fps, native_fps=native_fps)
         resolved_loop = self._resolve_loop_mode(loop_mode)
+        effective_interpolate = interpolate and interpolator != "none"
+        planned_target_fps = fps if fps is not None else generation_fps
+        rife_weights: Path | None = None
+        if (
+            effective_interpolate
+            and planned_target_fps > generation_fps
+            and is_rife_interpolator(interpolator)
+        ):
+            # Fail fast (especially in --offline mode) before running heavy diffusion stages.
+            rife_weights = self.ensure_interpolator_downloaded(interpolator)
+
         frames, source_fps = self.animate_frames(
             image,
             prompt,
@@ -597,19 +795,44 @@ class WallpaperAnimator:
             seed=seed,
             loop_mode=resolved_loop,
             crossfade_frames=crossfade_frames,
+            native_fps=generation_fps if self.spec.supports_variable_fps else None,
         )
         scaled = resize_frames(frames, max_width=video_max_width, max_height=video_max_height)
         del frames
-        try:
-            return encode_mp4_bytes(
-                scaled,
-                source_fps=source_fps,
-                output_fps=fps,
-                interpolate=interpolate,
-                seamless_loop=(resolved_loop != "none"),
-                codec=codec,
-                crf=crf,
+
+        target_fps = fps if fps is not None else source_fps
+        use_rife_stage = (
+            effective_interpolate
+            and target_fps > source_fps
+            and is_rife_interpolator(interpolator)
+            and len(scaled) >= 2
+        )
+        if use_rife_stage:
+            if rife_weights is None:
+                rife_weights = self.ensure_interpolator_downloaded(interpolator)
+            rspec = get_rife_spec(interpolator)
+            self._log_stage(
+                f"Этап 7: Нейро-интерполяция {rspec.title} ({source_fps} -> {target_fps} fps)..."
             )
+
+        try:
+            encode_kwargs: dict[str, Any] = {
+                "source_fps": source_fps,
+                "output_fps": fps,
+                "interpolate": effective_interpolate,
+                "seamless_loop": (resolved_loop != "none"),
+                "codec": codec,
+                "crf": crf,
+            }
+            if use_rife_stage and rife_weights is not None:
+                encode_kwargs.update(
+                    interpolator=interpolator,
+                    interpolator_weights=rife_weights,
+                    device=self._resolved_device or self.device,
+                    progress=self.progress,
+                    progress_stream=self.progress_stream,
+                )
+            return encode_mp4_bytes(scaled, **encode_kwargs)
         finally:
             del scaled
             release_memory()

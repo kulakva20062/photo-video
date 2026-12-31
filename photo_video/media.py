@@ -9,12 +9,19 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, TextIO
 
 import numpy as np
 from PIL import Image, ImageOps
+
+from .interpolator import (
+    DEFAULT_INTERPOLATOR,
+    SUPPORTED_INTERPOLATORS,
+    is_rife_interpolator,
+    iter_rife_frames_rgb,
+)
 
 SUPPORTED_LOOP_MODES: tuple[str, ...] = ("auto", "crossfade", "pingpong", "native", "none")
 SUPPORTED_VIDEO_CODECS: tuple[str, ...] = ("h264", "h265")
@@ -120,16 +127,19 @@ def prepare_photo_for_model(
     return resized.crop((left, top, left + target_w, top + target_h))
 
 
-def normalize_frame_count(num_frames: int) -> int:
-    """Ensure `num_frames` satisfies Wan's `4n + 1` requirement (minimum 9 frames)."""
+def normalize_frame_count(num_frames: int, *, stride: int = 4) -> int:
+    """Ensure `num_frames` satisfies the model's `stride * n + 1` requirement (minimum 9 frames)."""
+    if stride <= 0:
+        raise ValueError(f"stride должен быть положительным, получено {stride}")
     if num_frames < 9:
         raise ValueError(f"Минимальное число кадров — 9 (получено {num_frames}).")
-    remainder = (num_frames - 1) % 4
+    min_valid = ((9 - 1 + stride - 1) // stride) * stride + 1
+    remainder = (num_frames - 1) % stride
     if remainder == 0:
         return num_frames
-    if remainder >= 2:
-        return num_frames + (4 - remainder)
-    return max(9, num_frames - remainder)
+    if remainder * 2 >= stride:
+        return num_frames + (stride - remainder)
+    return max(min_valid, num_frames - remainder)
 
 
 def normalize_frames(raw_frames: Sequence[Any]) -> list[Image.Image]:
@@ -249,16 +259,21 @@ def encode_mp4_bytes(
     source_fps: int = 16,
     output_fps: int | None = None,
     interpolate: bool = True,
+    interpolator: str = DEFAULT_INTERPOLATOR,
+    interpolator_weights: Path | str | None = None,
+    device: str = "auto",
+    progress: bool = False,
+    progress_stream: TextIO | None = None,
     seamless_loop: bool = False,
     codec: str = DEFAULT_VIDEO_CODEC,
     crf: int = DEFAULT_CRF,
 ) -> bytes:
     """Encode RGB PIL frames into a high-quality MP4 video via ffmpeg.
 
-    Supports arbitrary target FPS (e.g. 24, 30, 60, 120, 200). When `output_fps > source_fps`
-    and `interpolate=True`, applies optical-flow motion interpolation (`minterpolate`) for
-    fluid live wallpaper playback. When `seamless_loop=True`, wraps boundary frames cyclically
-    around the seam before interpolation and trims back to the exact loop period so the
+    Supports arbitrary target FPS (e.g. 24, 30, 60, 120, 165, 200). When `output_fps > source_fps`
+    and `interpolate=True`, applies either the default optical-flow motion interpolation
+    (`minterpolate` on CPU) or optional neural GPU interpolation (`rife` / `rife-4.26` / `rife-4.25`).
+    When `seamless_loop=True`, wraps boundary frames cyclically around the seam so the
     transition from the last frame back to frame 0 is equally interpolated without any jump.
     """
     if not frames:
@@ -268,6 +283,11 @@ def encode_mp4_bytes(
     target_fps = output_fps if output_fps is not None else source_fps
     if target_fps <= 0:
         raise ValueError(f"fps должен быть положительным, получено {target_fps}")
+    if interpolator not in SUPPORTED_INTERPOLATORS:
+        raise ValueError(
+            f"Неподдерживаемый интерполятор {interpolator!r}. "
+            f"Доступны: {', '.join(SUPPORTED_INTERPOLATORS)}"
+        )
     if codec not in SUPPORTED_VIDEO_CODECS:
         raise ValueError(
             f"Неподдерживаемый кодек {codec!r}. Доступны: {', '.join(SUPPORTED_VIDEO_CODECS)}"
@@ -281,16 +301,36 @@ def encode_mp4_bytes(
             "ffmpeg не найден в PATH. Установите ffmpeg для кодирования видео в MP4."
         )
 
+    effective_interpolate = interpolate and interpolator != "none"
     width = _make_even(frames[0].width)
     height = _make_even(frames[0].height)
     total_frames = len(frames)
+
+    use_rife = (
+        effective_interpolate
+        and target_fps > source_fps
+        and total_frames >= 2
+        and is_rife_interpolator(interpolator)
+    )
+    if use_rife and interpolator_weights is None:
+        raise ValueError(
+            f"Для интерполятора '{interpolator}' необходимо указать путь к весам RIFE (interpolator_weights)."
+        )
 
     # Convert RGB -> YUV420p (BT.709 limited range) BEFORE temporal filters so minterpolate never
     # triggers FFmpeg's default BT.601 auto_scale_0 + YUV->RGB->YUV double conversion (which shifts
     # luma/chroma by ~4 units and runs optical flow on 3x heavier yuv444p planes).
     vf_filters: list[str] = ["scale=out_color_matrix=bt709:out_range=tv", "format=yuv420p"]
-    use_cyclic_interp = seamless_loop and target_fps > source_fps and interpolate and total_frames >= 2
-    if use_cyclic_interp:
+    use_cyclic_interp = (
+        not use_rife
+        and seamless_loop
+        and target_fps > source_fps
+        and effective_interpolate
+        and total_frames >= 2
+    )
+    if use_rife:
+        frame_indices = range(total_frames)
+    elif use_cyclic_interp:
         # Pick a cyclic head-padding length (>= 4) whose timestamp aligns exactly with target_fps
         # so output frame 0 lands on the original opening frame (even for coprime rates like 16->25,
         # 16->75, 16->165, 24->25), plus 4 tail frames to absorb minterpolate's internal lookahead
@@ -308,7 +348,7 @@ def encode_mp4_bytes(
         )
         vf_filters.append("setpts=PTS-STARTPTS")
         frame_indices = range(-pad_head, total_frames + pad_tail)
-    elif target_fps > source_fps and interpolate:
+    elif target_fps > source_fps and effective_interpolate:
         vf_filters.append(
             f"minterpolate=fps={target_fps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1:scd=none"
         )
@@ -329,6 +369,8 @@ def encode_mp4_bytes(
         err_path: Path,
         *,
         faststart: bool,
+        input_fps: int = source_fps,
+        raw_frame_stream: Iterator[bytes] | None = None,
     ) -> None:
         cmd: list[str] = [
             ffmpeg_bin,
@@ -342,7 +384,7 @@ def encode_mp4_bytes(
             "-s",
             f"{width}x{height}",
             "-r",
-            str(source_fps),
+            str(input_fps),
             "-i",
             "pipe:0",
             "-vf",
@@ -381,20 +423,43 @@ def encode_mp4_bytes(
                     stderr=err_fh,
                 )
                 assert proc.stdin is not None
+                stream_failed = False
                 try:
-                    for idx in seg_indices:
-                        frame = frames[idx % total_frames]
-                        rgb_frame = frame if frame.mode == "RGB" else frame.convert("RGB")
-                        if rgb_frame.size != (width, height):
-                            rgb_frame = rgb_frame.resize((width, height), Image.Resampling.LANCZOS)
-                        proc.stdin.write(rgb_frame.tobytes())
+                    if raw_frame_stream is not None:
+                        for raw_rgb in raw_frame_stream:
+                            proc.stdin.write(raw_rgb)
+                    else:
+                        for idx in seg_indices:
+                            frame = frames[idx % total_frames]
+                            rgb_frame = frame if frame.mode == "RGB" else frame.convert("RGB")
+                            if rgb_frame.size != (width, height):
+                                rgb_frame = rgb_frame.resize((width, height), Image.Resampling.LANCZOS)
+                            proc.stdin.write(rgb_frame.tobytes())
                 except BrokenPipeError:
                     pass
+                except BaseException:
+                    stream_failed = True
+                    raise
                 finally:
+                    if raw_frame_stream is not None and hasattr(raw_frame_stream, "close"):
+                        try:
+                            raw_frame_stream.close()
+                        except Exception:
+                            pass
                     try:
                         proc.stdin.close()
                     except OSError:
                         pass
+                    if stream_failed:
+                        try:
+                            proc.terminate()
+                        except OSError:
+                            pass
+                        try:
+                            proc.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait()
                 returncode = proc.wait()
         except OSError as exc:
             raise MediaError(f"Не удалось запустить ffmpeg: {exc}") from exc
@@ -497,6 +562,27 @@ def encode_mp4_bytes(
                 raise MediaError(
                     f"ffmpeg concat завершился с кодом {res.returncode}" + (f": {err}" if err else "")
                 )
+        elif use_rife:
+            assert interpolator_weights is not None
+            rife_stream = iter_rife_frames_rgb(
+                frames,
+                interpolator_weights,
+                source_fps=source_fps,
+                target_fps=target_fps,
+                seamless_loop=seamless_loop,
+                device=device,
+                progress=progress,
+                progress_stream=progress_stream,
+            )
+            _run_ffmpeg_segment(
+                vf_filters,
+                frame_indices,
+                out_path,
+                tmp_root / "ffmpeg.err",
+                faststart=True,
+                input_fps=target_fps,
+                raw_frame_stream=rife_stream,
+            )
         else:
             _run_ffmpeg_segment(
                 vf_filters,

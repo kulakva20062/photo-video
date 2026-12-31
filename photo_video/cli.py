@@ -14,6 +14,13 @@ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 os.environ.setdefault("USE_HUB_KERNELS", "NO")
 
 from .animator import WallpaperAnimator
+from .interpolator import (
+    DEFAULT_INTERPOLATOR,
+    RIFE_REGISTRY,
+    SUPPORTED_INTERPOLATORS,
+    ensure_interpolator,
+    is_rife_interpolator,
+)
 from .media import (
     DEFAULT_CRF,
     DEFAULT_VIDEO_CODEC,
@@ -48,8 +55,8 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Автономная утилита для анимирования обоев: на вход фото + промпт, "
             "на выход плавное зацикленное видео MP4 с настраиваемым FPS "
-            "(Qwen2.5-VL + Wan 2.2 / Wan 2.1 Q8_0 + Real-ESRGAN, <= 30 ГБ на каждую стадию "
-            "с полной очисткой памяти между этапами)."
+            "(Qwen2.5-VL + Wan 2.2 / Wan 2.1 / LTX-2.5 Q8_0 + Real-ESRGAN + minterpolate / RIFE, "
+            "<= 30 ГБ на каждую стадию с полной очисткой памяти между этапами)."
         ),
     )
 
@@ -172,15 +179,38 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help=(
-            "Целевой FPS выходного MP4 (например 24, 30, 60, 120, 200; "
+            "Целевой FPS выходного MP4 (например 24, 30, 50, 60, 120, 165, 200; "
             "по умолчанию нативный FPS модели: 16 или 24). "
-            "При значении выше нативного автоматически включается оптическая интерполяция."
+            "Для LTX-2.5 значения до 60 используются как реальная частота кадров генерации; "
+            "при значении выше нативного автоматически включается интерполяция."
+        ),
+    )
+    anim_group.add_argument(
+        "--native-fps",
+        type=int,
+        default=None,
+        help=(
+            "Реальная нативная частота кадров генерации для моделей с переменным FPS "
+            "(например --model ltx-2.5 --native-fps 30 или 50/60). "
+            "Для моделей с фиксированным FPS (Wan 2.2 / Wan 2.1) не поддерживается."
+        ),
+    )
+    anim_group.add_argument(
+        "--interpolator",
+        choices=SUPPORTED_INTERPOLATORS,
+        default=DEFAULT_INTERPOLATOR,
+        help=(
+            f"Способ доделывать промежуточные кадры при повышении --fps "
+            f"(по умолчанию '{DEFAULT_INTERPOLATOR}' — ffmpeg minterpolate на CPU): "
+            "'minterpolate' (основной), 'rife' / 'rife-4.26' (нейросеть RIFE v4.26 на GPU, ~25 МБ, "
+            "сохраняет мелкие детали и точный циклический стык), "
+            "'rife-4.25' (RIFE v4.25 на GPU), 'none' (без интерполяции)."
         ),
     )
     anim_group.add_argument(
         "--no-interpolate",
         action="store_true",
-        help="Отключить оптическую интерполяцию ffmpeg minterpolate при повышении --fps.",
+        help="Отключить интерполяцию кадров при повышении --fps.",
     )
     anim_group.add_argument(
         "--codec",
@@ -210,7 +240,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--frames",
         type=int,
         default=None,
-        help="Количество генерируемых кадров (формат 4n+1, например 33, 49, 61, 81, 129).",
+        help="Количество генерируемых кадров (формат 4n+1 для Wan или 8n+1 для LTX-2.5, например 33, 49, 61, 81, 97, 121).",
     )
     anim_group.add_argument(
         "--duration",
@@ -244,7 +274,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="auto",
         help=(
             "Режим бесшовного цикла: 'auto' (по умолчанию — нативный цикл first=last для "
-            "wan22-i2v-a14b и wan21-flf2v-14b, crossfade для wan22-ti2v-5b), "
+            "wan22-i2v-a14b, wan21-flf2v-14b и ltx-2.5, crossfade для wan22-ti2v-5b), "
             "'native' (нативный бесшовный цикл first=last кадр без швов и двоения), "
             "'crossfade' (плавное перетекание), 'pingpong' (туда-обратно), 'none' (без сшивки)."
         ),
@@ -439,10 +469,15 @@ def _format_models_list() -> str:
     ]
     for spec in MODEL_REGISTRY.values():
         default_mark = " [по умолчанию]" if spec.name == DEFAULT_MODEL_NAME else ""
+        if spec.supports_variable_fps:
+            cap_note = f"до {spec.max_native_fps} fps" if spec.max_native_fps else "произвольный"
+            fps_note = f"{spec.native_fps} fps (реальный переменный: {cap_note})"
+        else:
+            fps_note = f"{spec.native_fps} fps"
         lines.append(
             f"  - {spec.name}{default_mark}: {spec.title} "
             f"(макс. стадия: {spec.max_component_size_gb:.2f} ГБ, всего на диске: ~{spec.total_size_gb:.2f} ГБ, "
-            f"{spec.native_fps} fps, цикл: {spec.default_loop_mode})"
+            f"{fps_note}, цикл: {spec.default_loop_mode})"
         )
         lines.append(f"      {spec.description}")
 
@@ -456,6 +491,18 @@ def _format_models_list() -> str:
             f"  - {rspec.name}{default_mark}: {rspec.title} (~{rspec.total_size_gb:.2f} ГБ)"
         )
         lines.append(f"      {rspec.description}")
+
+    lines.append("")
+    lines.append("Доступные способы интерполяции кадров (--interpolator):")
+    lines.append(
+        "  - minterpolate [по умолчанию]: FFmpeg optical-flow minterpolate на CPU (встроен, без доп. весов)"
+    )
+    for key in ("rife-4.26", "rife-4.25"):
+        ispec = RIFE_REGISTRY[key]
+        alias = " (алиас: rife)" if key == "rife-4.26" else ""
+        lines.append(
+            f"  - {ispec.name}{alias}: {ispec.title} (~{ispec.size_mb:.1f} МБ, GPU, любой FPS + точный цикл)"
+        )
     return "\n".join(lines)
 
 
@@ -491,7 +538,7 @@ def main(
             elif args.loop_mode == "native" and not spec.supports_native_loop:
                 raise ValueError(
                     f"Модель '{spec.name}' не поддерживает нативный цикл (--loop native). "
-                    "Используйте --loop crossfade, --loop pingpong или выберите --model wan22-i2v-a14b / wan21-flf2v-14b."
+                    "Используйте --loop crossfade, --loop pingpong или выберите --model wan22-i2v-a14b / wan21-flf2v-14b / ltx-2.5."
                 )
             else:
                 loop_arg = args.loop_mode
@@ -506,6 +553,10 @@ def main(
 
         if args.offline and args.force_download:
             raise ValueError("Нельзя одновременно использовать --offline и --force-download.")
+        if args.no_interpolate and is_rife_interpolator(args.interpolator):
+            raise ValueError(
+                f"Флаг --no-interpolate несовместим с --interpolator {args.interpolator}."
+            )
 
         prompt_mode = _resolve_prompt_mode(args)
         system_prompt = _read_system_prompt(args)
@@ -542,6 +593,16 @@ def main(
                     progress_stream=err_stream,
                 )
                 log(f"VLM-переписчик готов: {rewriter_dir}")
+            if is_rife_interpolator(args.interpolator):
+                rife_path = ensure_interpolator(
+                    method=args.interpolator,
+                    model_dir=args.model_dir,
+                    offline=args.offline,
+                    force_download=args.force_download,
+                    progress=not args.quiet,
+                    progress_stream=err_stream,
+                )
+                log(f"Интерполятор RIFE готов: {rife_path}")
             return 0
 
         image_path = _resolve_image_path(args)
@@ -550,12 +611,29 @@ def main(
             raise ValueError("Флаг --auto-prompt требует VLM-переписчик (--prompt-mode vlm).")
         if args.frames is not None and args.duration is not None:
             raise ValueError("Нельзя одновременно указывать --frames и --duration.")
+        spec = get_model_spec(args.model)
+        if args.native_fps is not None:
+            if args.native_fps <= 0:
+                raise ValueError(f"--native-fps должен быть положительным, получено {args.native_fps}")
+            if not spec.supports_variable_fps:
+                raise ValueError(
+                    f"Модель '{spec.name}' имеет фиксированную нативную частоту {spec.native_fps} fps "
+                    "и не поддерживает --native-fps. Для выбора реальной частоты кадров используйте --model ltx-2.5."
+                )
+        if args.fps is not None and args.fps <= 0:
+            raise ValueError(f"--fps должен быть положительным, получено {args.fps}")
+
         resolved_frames_arg = args.frames
         if args.duration is not None:
             if not math.isfinite(args.duration) or args.duration <= 0:
                 raise ValueError(f"Длительность --duration должна быть конечным положительным числом, получено {args.duration}")
-            spec = get_model_spec(args.model)
-            resolved_frames_arg = max(9, int(round(args.duration * spec.native_fps)) + 1)
+            if args.native_fps is not None:
+                duration_fps = args.native_fps
+            elif spec.supports_variable_fps and args.fps is not None:
+                duration_fps = min(args.fps, spec.max_native_fps) if spec.max_native_fps is not None else args.fps
+            else:
+                duration_fps = spec.native_fps
+            resolved_frames_arg = max(9, int(round(args.duration * duration_fps)) + 1)
         to_stdout, output_path = _resolve_output(args, image_path)
 
         animator = WallpaperAnimator(
@@ -586,7 +664,9 @@ def main(
             "loop_mode": args.loop_mode,
             "crossfade_frames": args.crossfade_frames,
             "fps": args.fps,
-            "interpolate": not args.no_interpolate,
+            "native_fps": args.native_fps,
+            "interpolate": (not args.no_interpolate) and (args.interpolator != "none"),
+            "interpolator": args.interpolator,
             "video_max_width": args.video_width,
             "video_max_height": args.video_height,
             "codec": args.codec,

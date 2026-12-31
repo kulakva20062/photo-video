@@ -805,6 +805,120 @@ class TestCLI(unittest.TestCase):
                 self.assertEqual(rc, 1, f"Expected rc=1 for {bad_argv}")
                 self.assertIn("Ошибка:", err.getvalue())
 
+    def test_cli_ltx25_real_fps_and_rife_interpolator_flags(self) -> None:
+        out = io.StringIO()
+        err = io.StringIO()
+        rc_list = cli_main(["--list-models"], stdin=io.StringIO(""), stderr=err, stdout_text=out)
+        self.assertEqual(rc_list, 0)
+        listed = out.getvalue()
+        self.assertIn("ltx-2.5", listed)
+        self.assertIn("minterpolate [по умолчанию]", listed)
+        self.assertIn("rife-4.26", listed)
+        self.assertIn("rife-4.25", listed)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            photo = root / "scene.png"
+            Image.new("RGB", (64, 64), (10, 20, 30)).save(photo)
+            out_mp4 = root / "scene.mp4"
+
+            captured: dict[str, object] = {}
+
+            def _fake_to_file(self_anim: object, _img: object, _p: object, _out: object, **kw: object) -> Path:
+                captured.clear()
+                captured.update(kw)
+                out_mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+                return out_mp4
+
+            with mock.patch.object(WallpaperAnimator, "animate_to_file", _fake_to_file):
+                # LTX-2.5 with --fps 50 and --duration 3 -> real 50 fps -> 3*50+1 = 151 frames
+                err = io.StringIO()
+                rc = cli_main(
+                    [str(photo), "clouds", "-o", str(out_mp4), "--model", "ltx-2.5", "--fps", "50", "--duration", "3"],
+                    stderr=err,
+                )
+                self.assertEqual(rc, 0, err.getvalue())
+                self.assertEqual(captured["num_frames"], 151)
+                self.assertEqual(captured["fps"], 50)
+                self.assertEqual(captured["interpolator"], "minterpolate")
+
+                # LTX-2.5 with explicit --native-fps 48, --fps 165, --interpolator rife
+                rc2 = cli_main(
+                    [
+                        str(photo),
+                        "clouds",
+                        "-o",
+                        str(out_mp4),
+                        "--model",
+                        "ltx-2.5",
+                        "--native-fps",
+                        "48",
+                        "--fps",
+                        "165",
+                        "--duration",
+                        "2",
+                        "--interpolator",
+                        "rife",
+                    ],
+                    stderr=err,
+                )
+                self.assertEqual(rc2, 0, err.getvalue())
+                self.assertEqual(captured["num_frames"], 97)
+                self.assertEqual(captured["native_fps"], 48)
+                self.assertEqual(captured["fps"], 165)
+                self.assertEqual(captured["interpolator"], "rife")
+                self.assertEqual(captured["interpolate"], True)
+
+                # Wan 2.2 with --interpolator rife-4.25 works (RIFE works with any model!)
+                rc3 = cli_main(
+                    [
+                        str(photo),
+                        "clouds",
+                        "-o",
+                        str(out_mp4),
+                        "--model",
+                        "wan22-i2v-a14b",
+                        "--fps",
+                        "165",
+                        "--interpolator",
+                        "rife-4.25",
+                    ],
+                    stderr=err,
+                )
+                self.assertEqual(rc3, 0, err.getvalue())
+                self.assertEqual(captured["interpolator"], "rife-4.25")
+                self.assertIsNone(captured["native_fps"])
+
+            # Download-only with --interpolator rife downloads RIFE; default minterpolate does not
+            with (
+                mock.patch("photo_video.cli.ensure_model", return_value=root / "m"),
+                mock.patch("photo_video.cli.ensure_upscaler", return_value=root / "u.pth"),
+                mock.patch("photo_video.cli.ensure_rewriter", return_value=root / "rw"),
+                mock.patch("photo_video.cli.ensure_interpolator", return_value=root / "rife.pkl") as r_mock,
+            ):
+                rc_dl1 = cli_main(["--download-only", "--no-vlm-rewrite"], stderr=io.StringIO())
+                self.assertEqual(rc_dl1, 0)
+                r_mock.assert_not_called()
+
+                rc_dl2 = cli_main(
+                    ["--download-only", "--no-vlm-rewrite", "--interpolator", "rife"],
+                    stderr=io.StringIO(),
+                )
+                self.assertEqual(rc_dl2, 0)
+                r_mock.assert_called_once()
+
+            # Error paths: --native-fps on Wan, --native-fps <= 0, --no-interpolate + --interpolator rife
+            for bad_argv in (
+                [str(photo), "clouds", "--model", "wan22-i2v-a14b", "--native-fps", "30"],
+                [str(photo), "clouds", "--model", "ltx-2.5", "--native-fps", "0"],
+                [str(photo), "clouds", "--no-interpolate", "--interpolator", "rife"],
+                [str(photo), "clouds", "--no-interpolate", "--interpolator", "rife-4.25"],
+            ):
+                err_bad = io.StringIO()
+                rc_bad = cli_main(bad_argv, stderr=err_bad)
+                self.assertEqual(rc_bad, 1, f"Expected rc=1 for {bad_argv}")
+                self.assertIn("Ошибка:", err_bad.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -768,6 +768,43 @@ class TestCLI(unittest.TestCase):
                 self.assertEqual(rc2, 0, err.getvalue())
                 rw_mock.assert_not_called()
 
+    def test_cli_duration_option_converts_to_frames_and_rejects_conflicts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            photo = root / "scene.png"
+            Image.new("RGB", (64, 64), (10, 20, 30)).save(photo)
+            out = root / "scene.mp4"
+
+            captured: dict[str, object] = {}
+
+            def _fake_to_file(self_anim: object, _img: object, _p: object, _out: object, **kw: object) -> Path:
+                captured.update(kw)
+                out.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+                return out
+
+            with mock.patch.object(WallpaperAnimator, "animate_to_file", _fake_to_file):
+                err = io.StringIO()
+                rc = cli_main(
+                    [str(photo), "clouds", "-o", str(out), "--duration", "5", "--model", "wan22-i2v-a14b"],
+                    stderr=err,
+                )
+                self.assertEqual(rc, 0, err.getvalue())
+                # 5s * 16fps + 1 = 81 frames
+                self.assertEqual(captured["num_frames"], 81)
+
+            for bad_argv in (
+                [str(photo), "clouds", "--frames", "49", "--duration", "3"],
+                [str(photo), "clouds", "--duration", "0"],
+                [str(photo), "clouds", "--duration", "-2.5"],
+                [str(photo), "clouds", "--duration=inf"],
+                [str(photo), "clouds", "--duration=-inf"],
+                [str(photo), "clouds", "--duration=nan"],
+            ):
+                err = io.StringIO()
+                rc = cli_main(bad_argv, stderr=err)
+                self.assertEqual(rc, 1, f"Expected rc=1 for {bad_argv}")
+                self.assertIn("Ошибка:", err.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

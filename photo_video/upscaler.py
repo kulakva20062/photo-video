@@ -14,6 +14,7 @@ from PIL import Image
 from .model import (
     ModelError,
     ModelNotFoundError,
+    _configure_cuda_perf,
     _get_free_vram_bytes,
     _is_cuda_oom,
     _preload_cuda_driver,
@@ -243,76 +244,128 @@ def upscale_frames_realesrgan(
         state_dict = None
 
         active_device = resolved_device
-        if active_device == "cuda" and _get_free_vram_bytes() < 1_000_000_000:
-            active_device = "cpu"
-        active_dtype = torch.float16 if active_device == "cuda" else torch.float32
         active_tile_size = tile_size
+        if active_device == "cuda":
+            _configure_cuda_perf()
+            free_vram = _get_free_vram_bytes()
+            if free_vram < 384 * 1024**2:
+                active_device = "cpu"
+            elif free_vram < int(1.5 * 1024**3):
+                active_tile_size = min(tile_size, 256)
+        active_dtype = torch.float16 if active_device == "cuda" else torch.float32
         model.eval()
-        model.to(device=active_device, dtype=active_dtype)
+        try:
+            if active_device == "cuda":
+                model.to(device=active_device, dtype=active_dtype, memory_format=torch.channels_last)
+            else:
+                model.to(device=active_device, dtype=active_dtype)
+        except RuntimeError as exc:
+            if active_device != "cuda" or not _is_cuda_oom(exc):
+                raise
+            active_device = "cpu"
+            active_dtype = torch.float32
+            active_tile_size = tile_size
+            model.to(device=active_device, dtype=active_dtype, memory_format=torch.contiguous_format)
+            release_memory()
 
         out_stream = progress_stream if progress_stream is not None else sys.stderr
         total = len(frames)
         upscaled: list[Image.Image] = []
+        prev_cudnn_bench = torch.backends.cudnn.benchmark if active_device == "cuda" else None
+        if active_device == "cuda":
+            torch.backends.cudnn.benchmark = True
 
-        with torch.inference_mode():
-            for idx, frame in enumerate(frames, start=1):
-                rgb = frame if frame.mode == "RGB" else frame.convert("RGB")
-                arr = np.asarray(rgb, dtype=np.float32) / 255.0
-                while True:
-                    try:
-                        tensor = (
-                            torch.from_numpy(arr)
-                            .permute(2, 0, 1)
-                            .unsqueeze(0)
-                            .to(device=active_device, dtype=active_dtype)
-                        )
-                        sr = _upscale_tensor_tiled(
-                            model,
-                            tensor,
-                            scale=4,
-                            tile_size=active_tile_size,
-                            tile_pad=tile_pad,
-                        )
-                        break
-                    except RuntimeError as exc:
-                        if active_device != "cuda" or not _is_cuda_oom(exc):
-                            raise
-                        tensor = None
-                        sr = None
-                        release_memory()
-                        if active_tile_size > 128:
-                            active_tile_size = max(128, active_tile_size // 2)
-                        else:
-                            # Still OOM at minimum tile size -> spill upscaler to RAM & compute on CPU.
-                            active_device = "cpu"
-                            active_dtype = torch.float32
-                            active_tile_size = tile_size
-                            model.to(device=active_device, dtype=active_dtype)
+        try:
+            with torch.inference_mode():
+                for idx, frame in enumerate(frames, start=1):
+                    rgb = frame if frame.mode == "RGB" else frame.convert("RGB")
+                    arr = np.asarray(rgb, dtype=np.float32) / 255.0
+                    while True:
+                        try:
+                            tensor = (
+                                torch.from_numpy(arr)
+                                .permute(2, 0, 1)
+                                .unsqueeze(0)
+                                .to(
+                                    device=active_device,
+                                    dtype=active_dtype,
+                                    memory_format=(
+                                        torch.channels_last
+                                        if active_device == "cuda"
+                                        else torch.contiguous_format
+                                    ),
+                                )
+                            )
+                            sr = _upscale_tensor_tiled(
+                                model,
+                                tensor,
+                                scale=4,
+                                tile_size=active_tile_size,
+                                tile_pad=tile_pad,
+                            )
+                            tensor = None
+                            if active_device == "cuda" and (sr.shape[3] != out_w or sr.shape[2] != out_h):
+                                try:
+                                    sr = F.interpolate(
+                                        sr.float(),
+                                        size=(out_h, out_w),
+                                        mode="bicubic",
+                                        align_corners=False,
+                                        antialias=True,
+                                    )
+                                except RuntimeError as interp_exc:
+                                    if not _is_cuda_oom(interp_exc):
+                                        raise
+                                    # Keep RRDBNet fast on GPU and fall back to CPU PIL Lanczos resize.
+                                    sr = sr.cpu()
+                                    release_memory()
+                            break
+                        except RuntimeError as exc:
+                            if active_device != "cuda" or not _is_cuda_oom(exc):
+                                raise
+                            tensor = None
+                            sr = None
                             release_memory()
-                sr_np = (
-                    sr.squeeze(0)
-                    .float()
-                    .clamp_(0.0, 1.0)
-                    .mul_(255.0)
-                    .round_()
-                    .byte()
-                    .permute(1, 2, 0)
-                    .cpu()
-                    .numpy()
-                )
-                tensor = None
-                sr = None
-                sr_img = Image.fromarray(sr_np, mode="RGB")
-                del sr_np
-                if sr_img.size != (out_w, out_h):
-                    sr_img = sr_img.resize((out_w, out_h), Image.Resampling.LANCZOS)
-                upscaled.append(sr_img)
-                if progress:
-                    out_stream.write(f"\rАпскейл кадров ({out_w}x{out_h}): {idx}/{total}")
-                    out_stream.flush()
-        if progress:
-            out_stream.write("\n")
-            out_stream.flush()
+                            if active_tile_size > 128:
+                                active_tile_size = max(128, active_tile_size // 2)
+                            else:
+                                # Still OOM at minimum tile size -> spill upscaler to RAM & compute on CPU.
+                                active_device = "cpu"
+                                active_dtype = torch.float32
+                                active_tile_size = tile_size
+                                model.to(
+                                    device=active_device,
+                                    dtype=active_dtype,
+                                    memory_format=torch.contiguous_format,
+                                )
+                                release_memory()
+                    sr_np = (
+                        sr.squeeze(0)
+                        .float()
+                        .clamp_(0.0, 1.0)
+                        .mul_(255.0)
+                        .round_()
+                        .byte()
+                        .permute(1, 2, 0)
+                        .cpu()
+                        .numpy()
+                    )
+                    tensor = None
+                    sr = None
+                    sr_img = Image.fromarray(sr_np, mode="RGB")
+                    del sr_np
+                    if sr_img.size != (out_w, out_h):
+                        sr_img = sr_img.resize((out_w, out_h), Image.Resampling.LANCZOS)
+                    upscaled.append(sr_img)
+                    if progress:
+                        out_stream.write(f"\rАпскейл кадров ({out_w}x{out_h}): {idx}/{total}")
+                        out_stream.flush()
+            if progress:
+                out_stream.write("\n")
+                out_stream.flush()
+        finally:
+            if prev_cudnn_bench is not None:
+                torch.backends.cudnn.benchmark = prev_cudnn_bench
     finally:
         del sr, tensor, state_dict, ckpt, model
         release_memory()

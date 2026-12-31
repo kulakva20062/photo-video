@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+os.environ.setdefault("USE_HUB_KERNELS", "NO")
 
 from photo_video.cli import main
 

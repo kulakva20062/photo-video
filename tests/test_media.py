@@ -52,7 +52,7 @@ def _probe_video(path: Path) -> dict[str, object]:
             "-select_streams",
             "v:0",
             "-show_entries",
-            "stream=codec_name,width,height,r_frame_rate,avg_frame_rate,nb_frames",
+            "stream=codec_name,codec_tag_string,width,height,r_frame_rate,avg_frame_rate,nb_frames",
             "-of",
             "json",
             str(path),
@@ -411,6 +411,79 @@ class TestMediaProcessing(unittest.TestCase):
         self.assertEqual(len(dec_tex), 180)
         max_mad = float(np.max(np.mean(np.abs(np.diff(dec_tex, axis=0)), axis=(1, 2, 3))))
         self.assertLess(max_mad, 15.0, f"False scene-cut jump in minterpolate: max_mad={max_mad}")
+
+    @unittest.skipUnless(
+        shutil.which("ffmpeg") is not None and shutil.which("ffprobe") is not None,
+        "ffmpeg/ffprobe not available",
+    )
+    def test_encode_mp4_parallel_minterpolate_hd_exact_period_and_seam(self) -> None:
+        import math
+
+        # 640x360 triggers multi-core parallel minterpolate when cpu_count >= 4
+        total = 32
+        frames = [
+            Image.new(
+                "RGB",
+                (640, 360),
+                tuple([int(round(128 + 80 * math.sin(2.0 * math.pi * i / total)))] * 3),
+            )
+            for i in range(total)
+        ]
+
+        mp4_60 = encode_mp4_bytes(
+            frames,
+            source_fps=16,
+            output_fps=60,
+            interpolate=True,
+            seamless_loop=True,
+            codec="h264",
+            crf=18,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            out = save_mp4(Path(tmp) / "hd60.mp4", mp4_60)
+            info = _probe_video(out)
+            self.assertEqual(info["r_frame_rate"], "60/1")
+            # Exact period: 32 frames / 16 fps * 60 fps = 120 frames
+            self.assertEqual(int(info["nb_frames"]), 120)
+            raw_rgb = subprocess.check_output(
+                [
+                    "ffmpeg",
+                    "-v",
+                    "error",
+                    "-i",
+                    str(out),
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "rgb24",
+                    "pipe:1",
+                ]
+            )
+            decoded = np.frombuffer(raw_rgb, dtype=np.uint8).reshape(-1, 360, 640, 3)
+            self.assertEqual(len(decoded), 120)
+            luma = decoded[:, 180, 320, 0].astype(np.float32)
+            max_step = float(np.max(np.abs(np.diff(luma))))
+            seam_step = float(abs(luma[-1] - luma[0]))
+            self.assertLessEqual(seam_step, max_step + 4.0)
+            self.assertLessEqual(max_step, 12.0)
+
+        # Also verify parallel HD minterpolate + concat with H.265 preserves hvc1 tag & exact period.
+        mp4_h265 = encode_mp4_bytes(
+            frames,
+            source_fps=16,
+            output_fps=60,
+            interpolate=True,
+            seamless_loop=True,
+            codec="h265",
+            crf=20,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            out265 = save_mp4(Path(tmp) / "hd60_h265.mp4", mp4_h265)
+            info265 = _probe_video(out265)
+            self.assertEqual(info265["codec_name"], "hevc")
+            self.assertEqual(info265.get("codec_tag_string"), "hvc1")
+            self.assertEqual(info265["r_frame_rate"], "60/1")
+            self.assertEqual(int(info265["nb_frames"]), 120)
 
     def test_encode_mp4_validation_errors(self) -> None:
         frames = _make_gradient_frames(4, size=(64, 48))

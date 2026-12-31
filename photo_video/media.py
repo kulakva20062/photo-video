@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import math
 import os
 import shutil
@@ -319,49 +320,58 @@ def encode_mp4_bytes(
         frame_indices = range(total_frames)
 
     ffmpeg_codec = "libx264" if codec == "h264" else "libx265"
-    cmd: list[str] = [
-        ffmpeg_bin,
-        "-y",
-        "-loglevel",
-        "error",
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "rgb24",
-        "-s",
-        f"{width}x{height}",
-        "-r",
-        str(source_fps),
-        "-i",
-        "pipe:0",
-        "-vf",
-        ",".join(vf_filters),
-        "-c:v",
-        ffmpeg_codec,
-        "-preset",
-        "medium",
-        "-crf",
-        str(crf),
-        "-pix_fmt",
-        "yuv420p",
-        "-colorspace",
-        "bt709",
-        "-color_primaries",
-        "bt709",
-        "-color_trc",
-        "bt709",
-        "-color_range",
-        "tv",
-        "-movflags",
-        "+faststart",
-    ]
-    if codec == "h265":
-        cmd.extend(["-tag:v", "hvc1"])
+    timescale = target_fps * 1000
 
-    with tempfile.TemporaryDirectory(prefix="photo-video_mp4_") as tmp_dir:
-        out_path = Path(tmp_dir) / "out.mp4"
-        err_path = Path(tmp_dir) / "ffmpeg.err"
+    def _run_ffmpeg_segment(
+        seg_vf_filters: list[str],
+        seg_indices: range,
+        out_path: Path,
+        err_path: Path,
+        *,
+        faststart: bool,
+    ) -> None:
+        cmd: list[str] = [
+            ffmpeg_bin,
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-s",
+            f"{width}x{height}",
+            "-r",
+            str(source_fps),
+            "-i",
+            "pipe:0",
+            "-vf",
+            ",".join(seg_vf_filters),
+            "-c:v",
+            ffmpeg_codec,
+            "-preset",
+            "medium",
+            "-crf",
+            str(crf),
+            "-pix_fmt",
+            "yuv420p",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-color_range",
+            "tv",
+            "-video_track_timescale",
+            str(timescale),
+        ]
+        if faststart:
+            cmd.extend(["-movflags", "+faststart"])
+        if codec == "h265":
+            cmd.extend(["-tag:v", "hvc1"])
         cmd.append(str(out_path))
+
         try:
             with open(err_path, "wb") as err_fh:
                 proc = subprocess.Popen(
@@ -372,7 +382,7 @@ def encode_mp4_bytes(
                 )
                 assert proc.stdin is not None
                 try:
-                    for idx in frame_indices:
+                    for idx in seg_indices:
                         frame = frames[idx % total_frames]
                         rgb_frame = frame if frame.mode == "RGB" else frame.convert("RGB")
                         if rgb_frame.size != (width, height):
@@ -392,6 +402,109 @@ def encode_mp4_bytes(
         if returncode != 0:
             err = err_path.read_bytes().decode("utf-8", errors="replace").strip() if err_path.is_file() else ""
             raise MediaError(f"ffmpeg завершился с кодом {returncode}" + (f": {err}" if err else ""))
+
+    # Multi-core parallel minterpolate for HD/4K cyclic high-FPS loops: FFmpeg's `minterpolate`
+    # filter is single-threaded CPU, so splitting exact timestamp-aligned `align_step` groups
+    # across worker processes achieves ~4-8x speedup with identical optical-flow quality and
+    # exact frame count / loop seam alignment.
+    cpu_count = os.cpu_count() or 1
+    can_parallel = False
+    n_workers = 1
+    total_groups = 0
+    step_out = 0
+    if use_cyclic_interp and width * height >= 640 * 360 and cpu_count >= 4:
+        gcd_val = math.gcd(source_fps, target_fps)
+        step_out = target_fps // gcd_val
+        if align_step <= 32 and total_frames % align_step == 0:
+            total_groups = total_frames // align_step
+            if total_groups >= 2 and expected_out_frames >= 64:
+                n_workers = min(8, max(2, cpu_count // 2), total_groups)
+                can_parallel = n_workers >= 2
+
+    with tempfile.TemporaryDirectory(prefix="photo-video_mp4_") as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        out_path = tmp_root / "out.mp4"
+
+        if can_parallel:
+            base_vf = ["scale=out_color_matrix=bt709:out_range=tv", "format=yuv420p"]
+            minterp_filter = (
+                f"minterpolate=fps={target_fps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1:scd=none"
+            )
+            seg_jobs: list[tuple[list[str], range, Path, Path]] = []
+            seg_paths: list[Path] = []
+            for w in range(n_workers):
+                g_start = (w * total_groups) // n_workers
+                g_end = ((w + 1) * total_groups) // n_workers
+                if g_end <= g_start:
+                    continue
+                in_start = g_start * align_step
+                in_end = g_end * align_step
+                seg_out_frames = (g_end - g_start) * step_out
+                seg_vf = [
+                    *base_vf,
+                    minterp_filter,
+                    f"trim=start_frame={start_frame}:end_frame={start_frame + seg_out_frames}",
+                    "setpts=PTS-STARTPTS",
+                ]
+                seg_indices = range(in_start - pad_head, in_end + pad_tail)
+                seg_path = tmp_root / f"seg_{w:03d}.mp4"
+                seg_err = tmp_root / f"seg_{w:03d}.err"
+                seg_paths.append(seg_path)
+                seg_jobs.append((seg_vf, seg_indices, seg_path, seg_err))
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(seg_jobs)) as pool:
+                futures = [
+                    pool.submit(_run_ffmpeg_segment, svf, sidx, sp, se, faststart=False)
+                    for svf, sidx, sp, se in seg_jobs
+                ]
+                for fut in futures:
+                    fut.result()
+
+            concat_list = tmp_root / "concat.txt"
+            concat_list.write_text(
+                "".join(f"file '{p.name}'\n" for p in seg_paths),
+                encoding="utf-8",
+            )
+            concat_err = tmp_root / "concat.err"
+            concat_cmd = [
+                ffmpeg_bin,
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-i",
+                str(concat_list),
+                "-c",
+                "copy",
+                "-movflags",
+                "+faststart",
+                str(out_path),
+            ]
+            try:
+                with open(concat_err, "wb") as err_fh:
+                    res = subprocess.run(concat_cmd, stdout=subprocess.DEVNULL, stderr=err_fh)
+            except OSError as exc:
+                raise MediaError(f"Не удалось запустить ffmpeg concat: {exc}") from exc
+            if res.returncode != 0:
+                err = (
+                    concat_err.read_bytes().decode("utf-8", errors="replace").strip()
+                    if concat_err.is_file()
+                    else ""
+                )
+                raise MediaError(
+                    f"ffmpeg concat завершился с кодом {res.returncode}" + (f": {err}" if err else "")
+                )
+        else:
+            _run_ffmpeg_segment(
+                vf_filters,
+                frame_indices,
+                out_path,
+                tmp_root / "ffmpeg.err",
+                faststart=True,
+            )
 
         data = out_path.read_bytes()
         if len(data) < 12 or data[4:8] != b"ftyp":

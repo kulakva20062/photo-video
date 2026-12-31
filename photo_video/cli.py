@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import sys
 from collections.abc import Sequence
@@ -10,6 +11,7 @@ from pathlib import Path
 from typing import TextIO
 
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+os.environ.setdefault("USE_HUB_KERNELS", "NO")
 
 from .animator import WallpaperAnimator
 from .media import (
@@ -208,7 +210,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--frames",
         type=int,
         default=None,
-        help="Количество генерируемых кадров (формат 4n+1, например 33, 49, 61, 81).",
+        help="Количество генерируемых кадров (формат 4n+1, например 33, 49, 61, 81, 129).",
+    )
+    anim_group.add_argument(
+        "--duration",
+        type=float,
+        default=None,
+        metavar="SEC",
+        help="Длительность анимации в секундах (альтернатива --frames, например 3, 5, 8).",
     )
     anim_group.add_argument(
         "--steps",
@@ -539,6 +548,14 @@ def main(
         prompt = _read_prompt(args, in_stream)
         if args.auto_prompt and prompt_mode != "vlm":
             raise ValueError("Флаг --auto-prompt требует VLM-переписчик (--prompt-mode vlm).")
+        if args.frames is not None and args.duration is not None:
+            raise ValueError("Нельзя одновременно указывать --frames и --duration.")
+        resolved_frames_arg = args.frames
+        if args.duration is not None:
+            if not math.isfinite(args.duration) or args.duration <= 0:
+                raise ValueError(f"Длительность --duration должна быть конечным положительным числом, получено {args.duration}")
+            spec = get_model_spec(args.model)
+            resolved_frames_arg = max(9, int(round(args.duration * spec.native_fps)) + 1)
         to_stdout, output_path = _resolve_output(args, image_path)
 
         animator = WallpaperAnimator(
@@ -562,7 +579,7 @@ def main(
             "auto_prompt": args.auto_prompt,
             "width": args.width,
             "height": args.height,
-            "num_frames": args.frames,
+            "num_frames": resolved_frames_arg,
             "num_inference_steps": args.steps,
             "guidance_scale": args.guidance,
             "seed": args.seed,

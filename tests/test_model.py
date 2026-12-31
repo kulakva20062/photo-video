@@ -1766,6 +1766,511 @@ class TestModelRegistryAndValidation(unittest.TestCase):
             model_mod.release_memory()
             self.assertEqual(len(go._STREAM_PINNED_STAGING), 0)
 
+    def test_use_hub_kernels_disabled_by_default_and_respects_override(self) -> None:
+        import subprocess
+        import sys
+
+        env = {k: v for k, v in os.environ.items() if k != "USE_HUB_KERNELS"}
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import os, photo_video, photo_video.cli; print(os.environ.get('USE_HUB_KERNELS', ''))",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(proc.stdout.strip(), "NO")
+
+        env_custom = {**env, "USE_HUB_KERNELS": "YES"}
+        proc_custom = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import os, photo_video; print(os.environ.get('USE_HUB_KERNELS', ''))",
+            ],
+            env=env_custom,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(proc_custom.stdout.strip(), "YES")
+
+    def test_fast_q8_0_dequantize_matches_diffusers_reference(self) -> None:
+        import gguf
+        import torch
+        from diffusers.quantizers.gguf.utils import GGUFLinear, GGUFParameter, dequantize_gguf_tensor
+
+        torch.manual_seed(7)
+        # 64 output features x 64 input features -> 64 * 2 Q8_0 blocks of 34 bytes each
+        raw_scales = (torch.randn(128, 1) * 0.05).to(torch.float16).view(torch.uint8)
+        raw_quants = torch.randint(0, 256, (128, 32), dtype=torch.uint8)
+        raw_bytes = torch.cat([raw_scales, raw_quants], dim=1).reshape(64, 68)
+
+        lin = GGUFLinear(64, 64, bias=True, compute_dtype=torch.bfloat16)
+        lin.weight = GGUFParameter(raw_bytes.clone(), quant_type=gguf.GGMLQuantizationType.Q8_0)
+        lin.bias = torch.nn.Parameter(torch.randn(64, dtype=torch.float32), requires_grad=False)
+
+        # Exact Q8_0 mathematical ground truth: float16 scale * int8 quants
+        blocks_ref = raw_bytes.reshape(-1, 34)
+        exact_w = (blocks_ref[:, :2].view(torch.float16).float() * blocks_ref[:, 2:].view(torch.int8).float()).reshape(64, 64)
+
+        for dtype in (torch.float32, torch.bfloat16):
+            ref_w = dequantize_gguf_tensor(lin.weight).to(dtype=dtype)
+            fast_w, fast_b = model_mod._dequantize_linear_weight(lin, dtype)
+            self.assertEqual(fast_w.shape, ref_w.shape)
+            self.assertEqual(fast_w.dtype, dtype)
+            self.assertIsNotNone(fast_b)
+            if dtype == torch.bfloat16:
+                # Bit-for-bit identical to diffusers' fp16->bf16 dequantization
+                self.assertEqual((fast_w.float() - ref_w.float()).abs().max().item(), 0.0)
+            else:
+                # Exact fp32 Q8_0 ground truth (0.0 diff)
+                self.assertEqual((fast_w.float() - exact_w).abs().max().item(), 0.0)
+
+        if torch.cuda.is_available():
+            lin_cuda = GGUFLinear(64, 64, bias=True, compute_dtype=torch.bfloat16)
+            lin_cuda.weight = GGUFParameter(raw_bytes.to("cuda"), quant_type=gguf.GGMLQuantizationType.Q8_0)
+            lin_cuda.bias = torch.nn.Parameter(lin.bias.data.to("cuda"), requires_grad=False)
+            ref_w_cuda = dequantize_gguf_tensor(lin_cuda.weight).to(dtype=torch.bfloat16)
+            fast_w_cuda, _ = model_mod._dequantize_linear_weight(lin_cuda, torch.bfloat16)
+            self.assertEqual(fast_w_cuda.device.type, "cuda")
+            self.assertEqual((fast_w_cuda.float() - ref_w_cuda.float()).abs().max().item(), 0.0)
+
+    def test_memory_efficient_wan_blocks_and_chunked_output_match_reference(self) -> None:
+        import torch
+        from diffusers import WanTransformer3DModel
+
+        # Verify numerical equivalence across all 3 Wan architectures:
+        # 1) Wan 2.2 I2V (temb 3D, no image proj)
+        # 2) Wan 2.2 TI2V (temb 4D expand_timesteps)
+        # 3) Wan 2.1 FLF2V (image cross-attn add_k_proj)
+        cases = [
+            (
+                "i2v",
+                dict(
+                    in_channels=12,
+                    image_dim=None,
+                    added_kv_proj_dim=None,
+                    pos_embed_seq_len=None,
+                ),
+                torch.randn(1, 12, 3, 8, 8),
+                torch.tensor([500.0]),
+                torch.randn(1, 8, 16),
+                None,
+            ),
+            (
+                "ti2v",
+                dict(
+                    in_channels=4,
+                    image_dim=None,
+                    added_kv_proj_dim=None,
+                    pos_embed_seq_len=None,
+                ),
+                torch.randn(1, 4, 3, 8, 8),
+                torch.linspace(100.0, 900.0, 3 * 4 * 4).unsqueeze(0),
+                torch.randn(1, 8, 16),
+                None,
+            ),
+            (
+                "flf2v",
+                dict(
+                    in_channels=12,
+                    image_dim=16,
+                    added_kv_proj_dim=24,
+                    pos_embed_seq_len=12,
+                ),
+                torch.randn(1, 12, 3, 8, 8),
+                torch.tensor([500.0]),
+                torch.randn(1, 512, 16),
+                torch.randn(2, 6, 16),
+            ),
+        ]
+
+        for label, extra_cfg, sample, ts, enc, enc_img in cases:
+            torch.manual_seed(123)
+            tr = WanTransformer3DModel(
+                patch_size=(1, 2, 2),
+                num_attention_heads=2,
+                attention_head_dim=12,
+                out_channels=4,
+                text_dim=16,
+                freq_dim=16,
+                ffn_dim=32,
+                num_layers=2,
+                cross_attn_norm=True,
+                qk_norm="rms_norm_across_heads",
+                eps=1e-6,
+                rope_max_seq_len=256,
+                **extra_cfg,
+            ).eval()
+
+            with torch.inference_mode():
+                ref = tr(
+                    hidden_states=sample,
+                    timestep=ts,
+                    encoder_hidden_states=enc,
+                    encoder_hidden_states_image=enc_img,
+                    return_dict=False,
+                )[0]
+
+            model_mod._enable_chunked_rope(tr, chunk_size=7)
+            wrapped_n = model_mod._enable_memory_efficient_wan_blocks(tr, norm_chunk_size=7, attn_q_chunk_size=11)
+            self.assertEqual(wrapped_n, 2, msg=label)
+            self.assertTrue(model_mod._enable_chunked_wan_output(tr, chunk_size=7), msg=label)
+
+            with torch.inference_mode():
+                got = tr(
+                    hidden_states=sample,
+                    timestep=ts,
+                    encoder_hidden_states=enc,
+                    encoder_hidden_states_image=enc_img,
+                    return_dict=False,
+                )[0]
+
+            self.assertLess((got - ref).abs().max().item(), 1e-4, msg=f"Mismatch in {label}")
+            model_mod.strip_model_hooks(tr)
+            self.assertFalse(getattr(tr, "_photo_video_chunked_out", False))
+            self.assertFalse(getattr(tr.blocks[0], "_photo_video_mem_eff_block", False))
+
+        # Also verify CUDA leaf-streaming + compact_gpu mode with memory-efficient Wan blocks & zero VRAM leak
+        if torch.cuda.is_available():
+            model_mod.release_memory()
+            baseline = torch.cuda.memory_allocated()
+            torch.manual_seed(42)
+            tr_c = WanTransformer3DModel(
+                patch_size=(1, 2, 2),
+                num_attention_heads=2,
+                attention_head_dim=12,
+                in_channels=12,
+                out_channels=4,
+                text_dim=16,
+                freq_dim=16,
+                ffn_dim=32,
+                num_layers=2,
+                cross_attn_norm=True,
+                qk_norm="rms_norm_across_heads",
+                eps=1e-6,
+                image_dim=None,
+                added_kv_proj_dim=None,
+                rope_max_seq_len=256,
+            ).to(dtype=torch.bfloat16).eval()
+
+            x_c = torch.randn(1, 12, 3, 8, 8, device="cuda", dtype=torch.bfloat16)
+            ts_c = torch.tensor([500.0], device="cuda")
+            enc_c = torch.randn(1, 8, 16, device="cuda", dtype=torch.bfloat16)
+            tr_c.to("cuda")
+            with torch.inference_mode():
+                ref_c = tr_c(hidden_states=x_c, timestep=ts_c, encoder_hidden_states=enc_c, return_dict=False)[0].cpu()
+
+            tr_c.to("cpu")
+            model_mod._enable_chunked_rope(tr_c, chunk_size=7)
+            model_mod._enable_memory_efficient_wan_blocks(tr_c, norm_chunk_size=7, attn_q_chunk_size=11)
+            model_mod._enable_chunked_wan_output(tr_c, chunk_size=7)
+            b0_c = model_mod._module_bytes(tr_c.blocks[0])
+            # Enough for entry + exit + 1 staging block (so 0 resident blocks, all streamed on GPU)
+            tight_vram = 1024 + model_mod._module_bytes(tr_c) - b0_c
+            res_c, stream_c = model_mod._attach_hybrid_gpu_cpu_wan(
+                tr_c,
+                activation_headroom_bytes=1024,
+                free_vram_bytes=tight_vram,
+                progress=False,
+            )
+            self.assertGreater(stream_c, 0)
+            tr_c._photo_video_hybrid_state["stream_granularity"] = "leaf"
+            tr_c._photo_video_hybrid_state["compact_gpu"] = True
+            with torch.inference_mode():
+                got_c = tr_c(hidden_states=x_c, timestep=ts_c, encoder_hidden_states=enc_c, return_dict=False)[0]
+            self.assertEqual(got_c.device.type, "cuda")
+            self.assertLess((got_c.cpu().float() - ref_c.float()).abs().max().item(), 1e-2)
+            model_mod.strip_model_hooks(tr_c)
+            del tr_c, x_c, ts_c, enc_c, ref_c, got_c
+            model_mod.release_memory()
+            self.assertLessEqual(torch.cuda.memory_allocated() - baseline, 16 * 1024 * 1024)
+
+    def test_low_vram_tiled_vae_encode_and_decode_match_diffusers(self) -> None:
+        import torch
+        from diffusers import AutoencoderKLWan
+
+        torch.manual_seed(99)
+        vae = AutoencoderKLWan(
+            base_dim=8,
+            z_dim=4,
+            dim_mult=[1, 1, 1, 1],
+            num_res_blocks=1,
+            temperal_downsample=[False, True, True],
+            latents_mean=[0.0, 0.0, 0.0, 0.0],
+            latents_std=[1.0, 1.0, 1.0, 1.0],
+        ).eval()
+        vae.enable_tiling(
+            tile_sample_min_height=32,
+            tile_sample_min_width=32,
+            tile_sample_stride_height=24,
+            tile_sample_stride_width=24,
+        )
+
+        # 64x64 video (> 32x32 tile_min) forces 3x3 overlapping spatial tiles
+        vid = torch.randn(1, 3, 5, 64, 64, dtype=torch.float32)
+        with torch.inference_mode():
+            ref_moments = vae.tiled_encode(vid)
+            got_moments = model_mod._tiled_encode_wan_low_vram(vae, vid, torch.device("cpu"), tile_size=32)
+        self.assertLess((got_moments - ref_moments).abs().max().item(), 1e-5)
+
+        lat = torch.randn(1, 4, 2, 8, 8, dtype=torch.float32)
+        with torch.inference_mode():
+            ref_dec = vae.tiled_decode(lat, return_dict=False)[0]
+            got_dec = model_mod._tiled_decode_wan_low_vram(vae, lat, torch.device("cpu"), tile_size=32)
+        self.assertLess((got_dec - ref_dec).abs().max().item(), 1e-5)
+
+    def test_vae_tile_candidates_adaptive_thresholds(self) -> None:
+        self.assertEqual(model_mod._vae_tile_candidates(int(8.0 * 1024**3), 32), [512, 256, 128])
+        self.assertEqual(model_mod._vae_tile_candidates(int(5.5 * 1024**3), 32), [256, 128])
+        self.assertEqual(model_mod._vae_tile_candidates(int(1.5 * 1024**3), 32), [128])
+
+    def test_mem_eff_wan_block_mid_block_oom_recovery_is_exact(self) -> None:
+        import torch
+        from diffusers import WanTransformer3DModel
+
+        model_mod._preload_cuda_driver()
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA GPU not available")
+
+        torch.manual_seed(77)
+        tr = WanTransformer3DModel(
+            patch_size=(1, 2, 2),
+            num_attention_heads=2,
+            attention_head_dim=12,
+            in_channels=12,
+            out_channels=4,
+            text_dim=16,
+            freq_dim=16,
+            ffn_dim=32,
+            num_layers=2,
+            cross_attn_norm=True,
+            qk_norm="rms_norm_across_heads",
+            eps=1e-6,
+            image_dim=None,
+            added_kv_proj_dim=None,
+            rope_max_seq_len=256,
+        ).to(dtype=torch.bfloat16).eval()
+
+        x = torch.randn(1, 12, 3, 8, 8, device="cuda", dtype=torch.bfloat16)
+        ts = torch.tensor([500.0], device="cuda")
+        enc = torch.randn(1, 8, 16, device="cuda", dtype=torch.bfloat16)
+        tr.to("cuda")
+        with torch.inference_mode():
+            ref = tr(hidden_states=x, timestep=ts, encoder_hidden_states=enc, return_dict=False)[0].cpu()
+
+        # Re-attach hybrid streaming with chunk_size=7 so attn2 & ffn run multiple chunks,
+        # and inject a simulated CUDA OOM halfway through block 0's norm2 (attn2) AND norm3 (ffn)!
+        tr.to("cpu")
+        model_mod._enable_chunked_rope(tr, chunk_size=7)
+        model_mod._enable_memory_efficient_wan_blocks(tr, norm_chunk_size=7, attn_q_chunk_size=11)
+        model_mod._enable_chunked_wan_output(tr, chunk_size=7)
+        model_mod._attach_hybrid_gpu_cpu_wan(
+            tr,
+            activation_headroom_bytes=1024,
+            free_vram_bytes=2 * 1024**3,
+            progress=False,
+        )
+
+        # Capture clean mem-eff reference (no OOM) to verify bit-exact mid-block OOM resumption!
+        with torch.inference_mode():
+            clean_mem_eff = tr(hidden_states=x, timestep=ts, encoder_hidden_states=enc, return_dict=False)[0].cpu()
+
+        # Inject OOM on the 2nd chunk of block 0's norm2 and 2nd chunk of block 0's norm3!
+        orig_norm2 = tr.blocks[0].norm2.forward
+        orig_norm3 = tr.blocks[0].norm3.forward
+        norm2_calls = [0]
+        norm3_calls = [0]
+
+        def _oom_norm2(*args: object, **kwargs: object) -> object:
+            norm2_calls[0] += 1
+            if norm2_calls[0] == 2:
+                raise torch.cuda.OutOfMemoryError("simulated mid-attn2 OOM")
+            return orig_norm2(*args, **kwargs)
+
+        def _oom_norm3(*args: object, **kwargs: object) -> object:
+            norm3_calls[0] += 1
+            if norm3_calls[0] == 2:
+                raise torch.cuda.OutOfMemoryError("simulated mid-ffn OOM")
+            return orig_norm3(*args, **kwargs)
+
+        tr.blocks[0].norm2.forward = _oom_norm2
+        tr.blocks[0].norm3.forward = _oom_norm3
+        try:
+            with torch.inference_mode():
+                got = tr(hidden_states=x, timestep=ts, encoder_hidden_states=enc, return_dict=False)[0].cpu()
+        finally:
+            tr.blocks[0].norm2.forward = orig_norm2
+            tr.blocks[0].norm3.forward = orig_norm3
+            model_mod.strip_model_hooks(tr)
+            del tr
+            model_mod.release_memory()
+
+        # Exact match proves attn1 & completed chunks of attn2/ffn were NOT double-applied after OOM!
+        self.assertGreaterEqual(norm2_calls[0], 3)
+        self.assertGreaterEqual(norm3_calls[0], 3)
+        self.assertEqual((got.float() - clean_mem_eff.float()).abs().max().item(), 0.0)
+        self.assertLess((got.float() - ref.float()).abs().max().item(), 2e-2)
+
+    def test_compact_gpu_frees_hidden_states_vram_on_block_0(self) -> None:
+        import torch
+        from diffusers import WanTransformer3DModel
+        import photo_video.model as model_mod
+
+        model_mod._preload_cuda_driver()
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA GPU not available")
+
+        tr = WanTransformer3DModel(
+            patch_size=(1, 2, 2),
+            num_attention_heads=4,
+            attention_head_dim=32,
+            in_channels=16,
+            out_channels=16,
+            text_dim=64,
+            freq_dim=32,
+            ffn_dim=128,
+            num_layers=2,
+            cross_attn_norm=True,
+            qk_norm="rms_norm_across_heads",
+            eps=1e-6,
+        ).to(torch.bfloat16).eval()
+        model_mod._enable_chunked_rope(tr, chunk_size=8192)
+        model_mod._enable_chunked_ffn(tr, chunk_size=8192)
+        model_mod._enable_memory_efficient_wan_blocks(tr, norm_chunk_size=8192, attn_q_chunk_size=8192)
+        model_mod._enable_chunked_wan_output(tr, chunk_size=8192)
+        model_mod._attach_hybrid_gpu_cpu_wan(
+            tr,
+            activation_headroom_bytes=int(4.0 * 1024**3),
+            free_vram_bytes=int(2.0 * 1024**3),
+            progress=False,
+        )
+        self.assertTrue(tr._photo_video_hybrid_state["compact_gpu"])
+
+        mem_b0: list[int] = []
+        mem_b1: list[int] = []
+        orig_n0 = tr.blocks[0].norm1.forward
+        orig_n1 = tr.blocks[1].norm1.forward
+
+        def _spy0(x: torch.Tensor) -> torch.Tensor:
+            if not mem_b0:
+                mem_b0.append(torch.cuda.memory_allocated())
+            return orig_n0(x)
+
+        def _spy1(x: torch.Tensor) -> torch.Tensor:
+            if not mem_b1:
+                mem_b1.append(torch.cuda.memory_allocated())
+            return orig_n1(x)
+
+        tr.blocks[0].norm1.forward = _spy0
+        tr.blocks[1].norm1.forward = _spy1
+        try:
+            # seq_len = 17 * 32 * 64 = 34816 > 32768 -> triggers hs_on_cpu=True parking
+            lat = torch.randn(1, 16, 17, 64, 128, device="cuda", dtype=torch.bfloat16)
+            ts = torch.tensor([500.0], device="cuda", dtype=torch.float32)
+            enc = torch.randn(1, 16, 64, device="cuda", dtype=torch.bfloat16)
+            with torch.inference_mode():
+                out = tr(lat, ts, enc, return_dict=False)[0]
+            self.assertTrue(torch.isfinite(out).all().item())
+            # Zero leaked GPU hidden_states between block 0 and block 1 (previously leaked 8.91 MB!)
+            self.assertLess(abs(mem_b0[0] - mem_b1[0]), 512 * 1024)
+        finally:
+            model_mod.strip_model_hooks(tr)
+            del tr
+            model_mod.release_memory()
+
+    def test_mid_attn1_cuda_oom_never_evicts_active_block_or_corrupts_latents(self) -> None:
+        import torch
+        from diffusers import WanTransformer3DModel
+        import photo_video.model as model_mod
+
+        model_mod._preload_cuda_driver()
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA GPU not available")
+
+        torch.manual_seed(7)
+        tr = WanTransformer3DModel(
+            patch_size=(1, 2, 2),
+            num_attention_heads=4,
+            attention_head_dim=32,
+            in_channels=16,
+            out_channels=16,
+            text_dim=64,
+            freq_dim=32,
+            ffn_dim=128,
+            num_layers=2,
+            cross_attn_norm=True,
+            qk_norm="rms_norm_across_heads",
+            eps=1e-6,
+        ).to(torch.bfloat16).eval()
+        model_mod._enable_chunked_rope(tr, chunk_size=2048)
+        model_mod._enable_chunked_ffn(tr, chunk_size=2048)
+        model_mod._enable_memory_efficient_wan_blocks(tr, norm_chunk_size=2048, attn_q_chunk_size=1024)
+        model_mod._enable_chunked_wan_output(tr, chunk_size=2048)
+        model_mod._attach_hybrid_gpu_cpu_wan(
+            tr,
+            activation_headroom_bytes=int(0.5 * 1024**3),
+            free_vram_bytes=int(4.0 * 1024**3),
+            progress=False,
+        )
+
+        # seq_len = 8 * 16 * 16 = 2048 -> 2 query chunks of 1024
+        lat = torch.randn(1, 16, 8, 32, 32, device="cuda", dtype=torch.bfloat16)
+        ts = torch.tensor([500.0], device="cuda", dtype=torch.float32)
+        enc = torch.randn(1, 16, 64, device="cuda", dtype=torch.bfloat16)
+        with torch.inference_mode():
+            ref = tr(lat, ts, enc, return_dict=False)[0].cpu()
+
+        # Case 1: OOM at s=1024 on active resident block 1 (previously crashed with cpu/cuda mismatch!)
+        orig_nq1 = tr.blocks[1].attn1.norm_q.forward
+        calls1 = [0]
+
+        def _oom_once_b1(x: torch.Tensor) -> torch.Tensor:
+            if x.device.type == "cuda":
+                calls1[0] += 1
+                if calls1[0] == 2:
+                    raise torch.cuda.OutOfMemoryError("simulated OOM on active block 1")
+            return orig_nq1(x)
+
+        tr.blocks[1].attn1.norm_q.forward = _oom_once_b1
+        try:
+            with torch.inference_mode():
+                got1 = tr(lat, ts, enc, return_dict=False)[0].cpu()
+            self.assertLess((got1.float() - ref.float()).abs().mean().item(), 2e-3)
+        finally:
+            tr.blocks[1].attn1.norm_q.forward = orig_nq1
+
+        # Case 2: Persistent CUDA OOM at s=1024 with gpu_blocks=0 -> finishes [s:seq_len] on CPU with zero corruption!
+        tr.blocks[0].to("cpu")
+        tr.blocks[1].to("cpu")
+        tr._photo_video_hybrid_state["gpu_blocks"] = 0
+        orig_nq0 = tr.blocks[0].attn1.norm_q.forward
+        calls0 = [0]
+
+        def _always_oom_b0(x: torch.Tensor) -> torch.Tensor:
+            if x.device.type == "cuda":
+                calls0[0] += 1
+                if calls0[0] >= 2:
+                    raise torch.cuda.OutOfMemoryError("persistent CUDA OOM at s=1024")
+            return orig_nq0(x)
+
+        tr.blocks[0].attn1.norm_q.forward = _always_oom_b0
+        try:
+            with torch.inference_mode():
+                got2 = tr(lat, ts, enc, return_dict=False)[0].cpu()
+            self.assertGreaterEqual(calls0[0], 3)
+            self.assertLess((got2.float() - ref.float()).abs().mean().item(), 2e-3)
+            self.assertLess((got2.float() - ref.float()).abs().max().item(), 2e-2)
+        finally:
+            tr.blocks[0].attn1.norm_q.forward = orig_nq0
+            model_mod.strip_model_hooks(tr)
+            del tr
+            model_mod.release_memory()
+
 
 class TestAutonomousDownload(unittest.TestCase):
     def _make_mini_spec(self, files: dict[str, bytes]) -> ModelSpec:

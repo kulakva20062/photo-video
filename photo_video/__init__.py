@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import os
 
-# Must be set before the first `import torch` so PyTorch's CUDA caching allocator
-# uses expandable virtual segments and avoids multi-GiB reserved-but-unallocated fragmentation.
+# Must be set before the first `import torch` / `import transformers` so PyTorch's CUDA caching
+# allocator uses expandable virtual segments and Transformers never loads external Hub kernels.
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+os.environ.setdefault("USE_HUB_KERNELS", "NO")
 
 from .animator import WallpaperAnimator
 from .media import MediaError, encode_mp4_bytes, save_mp4

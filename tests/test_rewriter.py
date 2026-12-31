@@ -510,6 +510,201 @@ class TestRewritePromptIsolated(unittest.TestCase):
         self.assertFalse(hook.offload)
         self.assertIsNone(hook.weights_map)
 
+    def test_vlm_gpu_streaming_optimizer_on_real_tiny_qwen25_vl(self) -> None:
+        from photo_video.model import _preload_cuda_driver, release_memory, strip_model_hooks
+        from photo_video.rewriter import _optimize_vlm_gpu_streaming, _resolve_model_input_device
+        from transformers import Qwen2_5_VLForConditionalGeneration
+
+        _preload_cuda_driver()
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA GPU not available")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp) / "tiny_qwen25_vl"
+            _build_tiny_qwen25_vl_bundle(bundle)
+
+            ref_model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
+                str(bundle), dtype=torch.bfloat16, local_files_only=True
+            ).to("cuda").eval()
+
+            stream_model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
+                str(bundle), dtype=torch.bfloat16, local_files_only=True
+            ).to("cpu").eval()
+            # Simulate accelerate device_map='auto' spilling layers to CPU
+            stream_model.hf_device_map = {
+                "model.visual": 0,
+                "model.language_model.layers.0": 0,
+                "model.language_model.layers.1": "cpu",
+                "lm_head": "cpu",
+            }
+            # Give budget that fits lm_head + norm + 1 layer (so layer 0 resident, layer 1 streamed)
+            lm_head_b = sum(p.numel() * p.element_size() for p in stream_model.lm_head.parameters())
+            layer0_b = sum(p.numel() * p.element_size() for p in stream_model.model.language_model.layers[0].parameters())
+            optimized = _optimize_vlm_gpu_streaming(stream_model, lm_head_b + 3 * layer0_b)
+            self.assertTrue(optimized)
+            self.assertEqual(_resolve_model_input_device(stream_model).type, "cuda")
+            self.assertEqual(stream_model.model.language_model.embed_tokens.weight.device.type, "cpu")
+            self.assertEqual(next(stream_model.model.visual.parameters()).device.type, "cpu")
+
+            input_ids = torch.tensor([[1, 7, 10, 11, 12, 2]], device="cuda")
+            attention_mask = torch.ones_like(input_ids)
+            with torch.inference_mode():
+                ref_logits = ref_model(input_ids=input_ids, attention_mask=attention_mask).logits.cpu()
+                got_logits = stream_model(input_ids=input_ids, attention_mask=attention_mask).logits.cpu()
+
+            self.assertLess((got_logits.float() - ref_logits.float()).abs().max().item(), 1e-2)
+            strip_model_hooks(stream_model)
+            del ref_model, stream_model, ref_logits, got_logits
+            release_memory()
+
+    def test_vlm_gpu_streaming_handles_tied_word_embeddings(self) -> None:
+        from photo_video.model import _preload_cuda_driver, release_memory, strip_model_hooks
+        from photo_video.rewriter import _optimize_vlm_gpu_streaming
+        from transformers import Qwen2_5_VLForConditionalGeneration
+
+        _preload_cuda_driver()
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA GPU not available")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp) / "tiny_qwen25_vl_tied"
+            _build_tiny_qwen25_vl_bundle(bundle)
+
+            stream_model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
+                str(bundle), dtype=torch.bfloat16, local_files_only=True
+            ).to("cpu").eval()
+            # Tie embed_tokens and lm_head (like Qwen2.5-VL-3B-Instruct)
+            stream_model.lm_head.weight = stream_model.model.language_model.embed_tokens.weight
+            stream_model.hf_device_map = {
+                "model.visual": 0,
+                "model.language_model.layers.0": 0,
+                "model.language_model.layers.1": "cpu",
+                "lm_head": "cpu",
+            }
+            lm_head_b = sum(p.numel() * p.element_size() for p in stream_model.lm_head.parameters())
+            layer0_b = sum(p.numel() * p.element_size() for p in stream_model.model.language_model.layers[0].parameters())
+            self.assertTrue(_optimize_vlm_gpu_streaming(stream_model, lm_head_b + 3 * layer0_b))
+            # Tied embed_tokens stays on CUDA alongside lm_head — zero device mismatch crash!
+            self.assertEqual(stream_model.model.language_model.embed_tokens.weight.device.type, "cuda")
+            input_ids = torch.tensor([[1, 7, 10, 11, 12, 2]], device="cuda")
+            attention_mask = torch.ones_like(input_ids)
+            with torch.inference_mode():
+                logits = stream_model(input_ids=input_ids, attention_mask=attention_mask).logits
+            self.assertEqual(logits.device.type, "cuda")
+            self.assertTrue(torch.isfinite(logits).all().item())
+            strip_model_hooks(stream_model)
+            del stream_model, logits
+            release_memory()
+
+    def test_vlm_gpu_streaming_rolls_back_dynamic_cache_on_mid_layer_oom(self) -> None:
+        from photo_video.model import _preload_cuda_driver, release_memory, strip_model_hooks
+        from photo_video.rewriter import _optimize_vlm_gpu_streaming
+        from transformers import Qwen2_5_VLForConditionalGeneration
+        from transformers.cache_utils import DynamicCache
+
+        _preload_cuda_driver()
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA GPU not available")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp) / "tiny_qwen25_vl_kv"
+            _build_tiny_qwen25_vl_bundle(bundle)
+
+            torch.manual_seed(99)
+            vlm = Qwen2_5_VLForConditionalGeneration.from_pretrained(
+                str(bundle), dtype=torch.bfloat16, local_files_only=True
+            ).to("cpu").eval()
+            vlm.hf_device_map = {
+                "model.visual": 0,
+                "model.language_model.layers.0": 0,
+                "model.language_model.layers.1": "cpu",
+                "lm_head": "cpu",
+            }
+            lm_head_b = sum(p.numel() * p.element_size() for p in vlm.lm_head.parameters())
+            layer0_b = sum(p.numel() * p.element_size() for p in vlm.model.language_model.layers[0].parameters())
+            self.assertTrue(_optimize_vlm_gpu_streaming(vlm, lm_head_b + 3 * layer0_b))
+
+            input_ids = torch.tensor([[1, 7, 10, 11]], device="cuda")
+            next_tok = torch.tensor([[12]], device="cuda")
+            cache_ref = DynamicCache()
+            with torch.inference_mode():
+                ref1 = vlm(input_ids=input_ids, past_key_values=cache_ref, use_cache=True).logits.cpu()
+                ref2 = vlm(input_ids=next_tok, past_key_values=cache_ref, use_cache=True).logits.cpu()
+
+            # Inject CUDA OOM in layer 0 MLP AFTER self_attn already updated DynamicCache
+            orig_mlp = vlm.model.language_model.layers[0].mlp.forward
+            calls = [0]
+
+            def _oom_mlp(x: torch.Tensor) -> torch.Tensor:
+                calls[0] += 1
+                if calls[0] in (1, 3):
+                    raise torch.cuda.OutOfMemoryError("simulated mid-layer MLP OOM after KV update")
+                return orig_mlp(x)
+
+            vlm.model.language_model.layers[0].mlp.forward = _oom_mlp
+            cache_got = DynamicCache()
+            try:
+                with torch.inference_mode():
+                    got1 = vlm(input_ids=input_ids, past_key_values=cache_got, use_cache=True).logits.cpu()
+                    self.assertEqual(cache_got.get_seq_length(0), 4)
+                    got2 = vlm(input_ids=next_tok, past_key_values=cache_got, use_cache=True).logits.cpu()
+                    self.assertEqual(cache_got.get_seq_length(0), 5)
+                self.assertEqual((ref1.float() - got1.float()).abs().max().item(), 0.0)
+                self.assertEqual((ref2.float() - got2.float()).abs().max().item(), 0.0)
+            finally:
+                vlm.model.language_model.layers[0].mlp.forward = orig_mlp
+                strip_model_hooks(vlm)
+                del vlm, cache_ref, cache_got
+                release_memory()
+
+    def test_rewrite_prompt_isolated_recovers_from_initial_cuda_load_oom(self) -> None:
+        from photo_video.model import _preload_cuda_driver
+        from transformers import Qwen2_5_VLForConditionalGeneration
+
+        _preload_cuda_driver()
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA GPU not available")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp) / "tiny_qwen25_vl_load_oom"
+            _build_tiny_qwen25_vl_bundle(bundle)
+            real_from_pretrained = Qwen2_5_VLForConditionalGeneration.from_pretrained
+            load_calls: list[bool] = []
+
+            def _flaky_load(*args: object, **kwargs: object) -> object:
+                m = real_from_pretrained(*args, **kwargs)
+                load_calls.append("device_map" in kwargs)
+                if len(load_calls) == 1:
+                    orig_to = m.to
+
+                    def _oom_cuda(*a: object, **kw: object) -> object:
+                        if a and str(a[0]) == "cuda":
+                            raise torch.cuda.OutOfMemoryError("simulated OOM on full_gpu .to('cuda')")
+                        return orig_to(*a, **kw)
+
+                    m.to = _oom_cuda
+                return m
+
+            with (
+                mock.patch.object(Qwen2_5_VLForConditionalGeneration, "from_pretrained", side_effect=_flaky_load),
+                mock.patch("photo_video.rewriter._get_free_vram_bytes", return_value=20 * 1024**3),
+                mock.patch("photo_video.rewriter._estimate_bundle_weight_bytes", return_value=1 * 1024**3),
+                mock.patch("photo_video.rewriter.sanitize_rewritten_prompt", side_effect=lambda s: s.strip() or "gentle wind"),
+            ):
+                res = rewrite_prompt_isolated(
+                    bundle,
+                    Image.new("RGB", (56, 56), (50, 80, 120)),
+                    "wind",
+                    device="cuda",
+                    max_new_tokens=4,
+                    min_pixels=56 * 56,
+                    max_pixels=224 * 224,
+                )
+            self.assertEqual(res, "gentle wind")
+            self.assertGreaterEqual(len(load_calls), 2)
+            self.assertFalse(load_calls[0])
+            self.assertTrue(load_calls[1])
+
 
 if __name__ == "__main__":
     unittest.main()

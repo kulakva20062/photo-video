@@ -21,6 +21,7 @@ from .model import (
     ModelNotFoundError,
     _get_free_vram_bytes,
     _hf_url,
+    _is_cuda_oom,
     _preload_cuda_driver,
     download_file,
     get_default_model_dir,
@@ -482,24 +483,55 @@ def rewrite_prompt_isolated(
             )
 
         mm_token_type_ids = (tok_inputs["input_ids"] == image_token_id).to(dtype=torch.int32)
-        inputs = {**tok_inputs, **img_inputs, "mm_token_type_ids": mm_token_type_ids}
-
+        inputs_cpu = {**tok_inputs, **img_inputs, "mm_token_type_ids": mm_token_type_ids}
         input_device = _resolve_model_input_device(model)
-        inputs = {k: (v.to(input_device) if hasattr(v, "to") else v) for k, v in inputs.items()}
+        inputs = {k: (v.to(input_device) if hasattr(v, "to") else v) for k, v in inputs_cpu.items()}
 
         if seed is not None:
             torch.manual_seed(seed)
 
-        with torch.inference_mode():
-            out_ids = model.generate(
-                **inputs,
-                max_new_tokens=max_new_tokens,
-                do_sample=False,
-                temperature=None,
-                top_p=None,
-                top_k=None,
-                repetition_penalty=1.05,
+        try:
+            with torch.inference_mode():
+                out_ids = model.generate(
+                    **inputs,
+                    max_new_tokens=max_new_tokens,
+                    do_sample=False,
+                    temperature=None,
+                    top_p=None,
+                    top_k=None,
+                    repetition_penalty=1.05,
+                )
+        except RuntimeError as exc:
+            if resolved_device != "cuda" or not _is_cuda_oom(exc):
+                raise
+            # CUDA OOM during VLM generation: unload GPU shards and complete on CPU in RAM.
+            strip_model_hooks(model)
+            del out_ids, inputs, model
+            out_ids = None
+            inputs = None
+            model = None
+            release_memory()
+            model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
+                str(model_root),
+                dtype=torch.float32,
+                low_cpu_mem_usage=True,
+                local_files_only=True,
             )
+            model.eval()
+            model.to(torch.device("cpu"))
+            inputs = {k: (v.to("cpu") if hasattr(v, "to") else v) for k, v in inputs_cpu.items()}
+            if seed is not None:
+                torch.manual_seed(seed)
+            with torch.inference_mode():
+                out_ids = model.generate(
+                    **inputs,
+                    max_new_tokens=max_new_tokens,
+                    do_sample=False,
+                    temperature=None,
+                    top_p=None,
+                    top_k=None,
+                    repetition_penalty=1.05,
+                )
 
         prompt_len = int(inputs["input_ids"].shape[1])
         generated_ids = out_ids[:, prompt_len:]

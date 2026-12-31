@@ -149,6 +149,49 @@ class TestUpscaler(unittest.TestCase):
         self.assertEqual(len(out), 1)
         self.assertEqual(out[0].size, (128, 96))
 
+    def test_upscale_cuda_oom_shrinks_tile_and_falls_back_to_cpu(self) -> None:
+        tiny_net = RRDBNet(num_feat=8, num_block=1, num_grow_ch=4)
+        with tempfile.TemporaryDirectory() as tmp:
+            weights = Path(tmp) / "tiny.pth"
+            torch.save({"params_ema": tiny_net.state_dict()}, str(weights))
+            frames = [Image.fromarray(np.full((24, 32, 3), 120, dtype=np.uint8), mode="RGB")]
+
+            orig_tiled = upscaler_mod._upscale_tensor_tiled
+            seen_calls: list[tuple[str, int]] = []
+
+            def _oom_on_cuda(model: torch.nn.Module, tensor: torch.Tensor, **kw: object) -> torch.Tensor:
+                seen_calls.append((tensor.device.type, int(kw["tile_size"])))  # type: ignore[arg-type]
+                if tensor.device.type == "cuda":
+                    raise torch.cuda.OutOfMemoryError("simulated upscaler CUDA OOM")
+                return orig_tiled(model, tensor, **kw)  # type: ignore[arg-type]
+
+            if not torch.cuda.is_available():
+                self.skipTest("CUDA GPU not available")
+
+            with (
+                mock.patch.object(
+                    upscaler_mod,
+                    "RRDBNet",
+                    side_effect=lambda: RRDBNet(num_feat=8, num_block=1, num_grow_ch=4),
+                ),
+                mock.patch.object(upscaler_mod, "_upscale_tensor_tiled", side_effect=_oom_on_cuda),
+            ):
+                out = upscale_frames_realesrgan(
+                    frames,
+                    weights,
+                    target_width=96,
+                    target_height=72,
+                    device="cuda",
+                    tile_size=256,
+                    tile_pad=4,
+                    progress=False,
+                )
+
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0].size, (96, 72))
+        # Tried CUDA tile 256 -> shrunk to 128 -> fell back cleanly to CPU
+        self.assertEqual(seen_calls, [("cuda", 256), ("cuda", 128), ("cpu", 256)])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -906,6 +906,14 @@ def strip_model_hooks(module: Any) -> None:
         if getattr(sub, "_photo_video_chunked_ffn", False):
             sub.__dict__.pop("forward", None)
             sub.__dict__.pop("_photo_video_chunked_ffn", None)
+        if getattr(sub, "_photo_video_hybrid_wrapped", False):
+            sub.__dict__.pop("forward", None)
+            sub.__dict__.pop("_photo_video_hybrid_wrapped", None)
+        hybrid_state = sub.__dict__.pop("_photo_video_hybrid_state", None)
+        if isinstance(hybrid_state, dict):
+            cache = hybrid_state.get("cpu_cache")
+            if isinstance(cache, dict):
+                cache.clear()
         hf_hook = getattr(sub, "_hf_hook", None)
         if hf_hook is not None:
             try:
@@ -953,6 +961,340 @@ def _get_free_vram_bytes() -> int:
     except Exception:
         pass
     return 0
+
+
+def _is_cuda_oom(exc: BaseException) -> bool:
+    """Return True if `exc` represents a PyTorch CUDA out-of-memory error."""
+    try:
+        import torch
+
+        if isinstance(exc, torch.cuda.OutOfMemoryError):
+            return True
+    except Exception:
+        pass
+    return isinstance(exc, RuntimeError) and "out of memory" in str(exc).lower()
+
+
+def _module_bytes(module: Any) -> int:
+    """Compute exact parameter + buffer footprint in bytes without double-counting tied tensors."""
+    if module is None:
+        return 0
+    seen: set[tuple[int, int]] = set()
+    total = 0
+    for tensor in (*module.parameters(), *module.buffers()):
+        if tensor is None:
+            continue
+        key = (int(tensor.data_ptr()), int(tensor.numel() * tensor.element_size()))
+        if key not in seen:
+            seen.add(key)
+            total += key[1]
+    return total
+
+
+def _move_tree_to_device(obj: Any, device: Any) -> Any:
+    """Recursively move tensors inside tuples/lists/dicts to `device`."""
+    import torch
+
+    if isinstance(obj, torch.Tensor):
+        return obj if obj.device == device else obj.to(device)
+    if isinstance(obj, tuple):
+        return tuple(_move_tree_to_device(x, device) for x in obj)
+    if isinstance(obj, list):
+        return [_move_tree_to_device(x, device) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _move_tree_to_device(v, device) for k, v in obj.items()}
+    return obj
+
+
+def _attach_hybrid_gpu_cpu_umt5(
+    text_encoder: Any,
+    *,
+    activation_headroom_bytes: int = 3 * 1024**3,
+    free_vram_bytes: int | None = None,
+) -> tuple[int, int]:
+    """Split UMT5EncoderModel across GPU VRAM (prefix) and CPU RAM (overflow tail computed on CPU).
+
+    Returns `(gpu_blocks, cpu_blocks)`. When `gpu_blocks == 0`, the entire encoder lives and
+    executes on CPU. When `0 < gpu_blocks < total`, the embedding layer and first `gpu_blocks`
+    encoder blocks run resident on CUDA while the remaining blocks + final norm stay in RAM
+    and execute on CPU, with automatic CUDA-OOM demotion of GPU blocks to CPU if VRAM spikes.
+    """
+    import torch
+
+    encoder = getattr(text_encoder, "encoder", None)
+    blocks = getattr(encoder, "block", None) if encoder is not None else None
+    if encoder is None or blocks is None or len(blocks) == 0:
+        free_vram = _get_free_vram_bytes() if free_vram_bytes is None else free_vram_bytes
+        est = _module_bytes(text_encoder)
+        if free_vram >= est + activation_headroom_bytes:
+            text_encoder.to(torch.device("cuda"))
+            return (1, 0)
+        text_encoder.to(torch.device("cpu"))
+        return (0, 1)
+
+    total_blocks = len(blocks)
+    free_vram = _get_free_vram_bytes() if free_vram_bytes is None else free_vram_bytes
+    budget = max(0, free_vram - activation_headroom_bytes)
+
+    embed_mod = getattr(text_encoder, "shared", None) or getattr(encoder, "embed_tokens", None)
+    final_norm = getattr(encoder, "final_layer_norm", None)
+    entry_bytes = _module_bytes(embed_mod)
+    exit_bytes = _module_bytes(final_norm)
+    block_sizes = [_module_bytes(b) for b in blocks]
+    total_weight_bytes = entry_bytes + exit_bytes + sum(block_sizes)
+
+    cuda_dev = torch.device("cuda")
+    cpu_dev = torch.device("cpu")
+
+    if budget >= total_weight_bytes:
+        text_encoder.to(cuda_dev)
+        gpu_blocks = total_blocks
+    elif budget < entry_bytes + block_sizes[0]:
+        text_encoder.to(cpu_dev)
+        return (0, total_blocks)
+    else:
+        used = entry_bytes
+        gpu_blocks = 0
+        for bsize in block_sizes:
+            if used + bsize <= budget:
+                used += bsize
+                gpu_blocks += 1
+            else:
+                break
+
+        text_encoder.to(cpu_dev)
+        if embed_mod is not None:
+            embed_mod.to(cuda_dev)
+        for i in range(gpu_blocks):
+            blocks[i].to(cuda_dev)
+        if gpu_blocks == total_blocks and final_norm is not None:
+            final_norm.to(cuda_dev)
+
+    state: dict[str, Any] = {"gpu_blocks": gpu_blocks, "cpu_cache": {}}
+    text_encoder._photo_video_hybrid_state = state
+
+    def _demote_from(start_idx: int) -> None:
+        prev = state["gpu_blocks"]
+        if start_idx >= prev:
+            return
+        for j in range(start_idx, prev):
+            blocks[j].to(cpu_dev)
+        if final_norm is not None:
+            final_norm.to(cpu_dev)
+        state["gpu_blocks"] = start_idx
+        state["cpu_cache"].clear()
+        release_memory()
+
+    for idx, block in enumerate(blocks):
+        orig_forward = block.forward
+
+        def _make_umt5_bridge(block_idx: int, fn: Any) -> Any:
+            def _bridged_forward(
+                hidden_states: Any,
+                attention_mask: Any = None,
+                *args: Any,
+                **kwargs: Any,
+            ) -> Any:
+                if block_idx < state["gpu_blocks"] and hidden_states.device.type == "cuda":
+                    try:
+                        return fn(hidden_states, attention_mask, *args, **kwargs)
+                    except RuntimeError as exc:
+                        if not _is_cuda_oom(exc):
+                            raise
+                        _demote_from(block_idx)
+
+                # Compute this block in RAM on CPU.
+                h_cpu = hidden_states if hidden_states.device.type == "cpu" else hidden_states.to(cpu_dev)
+                if attention_mask is not None and isinstance(attention_mask, torch.Tensor):
+                    if attention_mask.device.type == "cpu":
+                        mask_cpu = attention_mask
+                    else:
+                        cache_key = ("mask", id(attention_mask))
+                        mask_cpu = state["cpu_cache"].get(cache_key)
+                        if mask_cpu is None:
+                            state["cpu_cache"].clear()
+                            mask_cpu = attention_mask.to(cpu_dev)
+                            state["cpu_cache"][cache_key] = mask_cpu
+                else:
+                    mask_cpu = attention_mask
+                args_cpu = _move_tree_to_device(args, cpu_dev)
+                kwargs_cpu = _move_tree_to_device(kwargs, cpu_dev)
+                return fn(h_cpu, mask_cpu, *args_cpu, **kwargs_cpu)
+
+            return _bridged_forward
+
+        block.forward = _make_umt5_bridge(idx, orig_forward)
+        block._photo_video_hybrid_wrapped = True
+
+    return (gpu_blocks, total_blocks - gpu_blocks)
+
+
+def _attach_hybrid_gpu_cpu_wan(
+    transformer: Any,
+    *,
+    activation_headroom_bytes: int = 5 * 1024**3,
+    free_vram_bytes: int | None = None,
+    progress: bool = False,
+    progress_stream: TextIO | None = None,
+    stage_label: str = "Denoise",
+) -> tuple[int, int]:
+    """Split WanTransformer3DModel across GPU VRAM (prefix) and CPU RAM (overflow tail computed on CPU).
+
+    - If all weights + activation headroom fit in VRAM: places the entire transformer on CUDA.
+    - If weights exceed VRAM budget: keeps entry layers + as many `blocks[0..K-1]` as fit
+      resident on CUDA, and leaves the overflow blocks `blocks[K..N-1]` + `norm_out` + `proj_out`
+      in RAM where they execute directly on CPU (with a single GPU->CPU handoff per step).
+    - If a GPU block still hits `torch.cuda.OutOfMemoryError` at runtime, dynamically demotes
+      that block and all trailing GPU blocks to CPU RAM and retries cleanly without crashing.
+
+    Returns `(gpu_blocks, cpu_blocks)`.
+    """
+    import torch
+
+    blocks = getattr(transformer, "blocks", None)
+    if blocks is None or len(blocks) == 0:
+        free_vram = _get_free_vram_bytes() if free_vram_bytes is None else free_vram_bytes
+        if free_vram >= _module_bytes(transformer) + activation_headroom_bytes:
+            transformer.to(torch.device("cuda"))
+            return (1, 0)
+        transformer.to(torch.device("cpu"))
+        return (0, 1)
+
+    total_blocks = len(blocks)
+    free_vram = _get_free_vram_bytes() if free_vram_bytes is None else free_vram_bytes
+    budget = max(0, free_vram - activation_headroom_bytes)
+
+    entry_names = ("rope", "patch_embedding", "condition_embedder")
+    exit_names = ("norm_out", "proj_out")
+    entry_mods = [getattr(transformer, n, None) for n in entry_names if getattr(transformer, n, None) is not None]
+    exit_mods = [getattr(transformer, n, None) for n in exit_names if getattr(transformer, n, None) is not None]
+
+    scale_shift = getattr(transformer, "scale_shift_table", None)
+    scale_shift_bytes = (
+        int(scale_shift.numel() * scale_shift.element_size())
+        if isinstance(scale_shift, torch.Tensor)
+        else 0
+    )
+    entry_bytes = sum(_module_bytes(m) for m in entry_mods) + scale_shift_bytes
+    exit_bytes = sum(_module_bytes(m) for m in exit_mods)
+    block_sizes = [_module_bytes(b) for b in blocks]
+    total_weight_bytes = entry_bytes + exit_bytes + sum(block_sizes)
+
+    cuda_dev = torch.device("cuda")
+    cpu_dev = torch.device("cpu")
+    out_stream = progress_stream if progress_stream is not None else sys.stderr
+
+    if budget >= total_weight_bytes:
+        transformer.to(cuda_dev)
+        gpu_blocks = total_blocks
+    elif budget < entry_bytes + block_sizes[0]:
+        transformer.to(cpu_dev)
+        if progress:
+            out_stream.write(
+                f"[{stage_label}] Недостаточно свободной VRAM ({free_vram / 1024**3:.1f} GiB) — "
+                f"расчёт трансформера в RAM на CPU (0/{total_blocks} GPU, {total_blocks}/{total_blocks} CPU)\n"
+            )
+            out_stream.flush()
+        return (0, total_blocks)
+    else:
+        used = entry_bytes
+        gpu_blocks = 0
+        for bsize in block_sizes:
+            if used + bsize <= budget:
+                used += bsize
+                gpu_blocks += 1
+            else:
+                break
+
+        transformer.to(cpu_dev)
+        for mod in entry_mods:
+            mod.to(cuda_dev)
+        if isinstance(scale_shift, torch.nn.Parameter):
+            transformer.scale_shift_table = torch.nn.Parameter(
+                scale_shift.data.to(cuda_dev), requires_grad=False
+            )
+        elif isinstance(scale_shift, torch.Tensor):
+            transformer.register_buffer("scale_shift_table", scale_shift.to(cuda_dev))
+
+        for i in range(gpu_blocks):
+            blocks[i].to(cuda_dev)
+        if gpu_blocks == total_blocks:
+            for mod in exit_mods:
+                mod.to(cuda_dev)
+
+        if progress and gpu_blocks < total_blocks:
+            gpu_gb = (entry_bytes + sum(block_sizes[:gpu_blocks])) / 1024**3
+            cpu_gb = (exit_bytes + sum(block_sizes[gpu_blocks:])) / 1024**3
+            out_stream.write(
+                f"[{stage_label}] Гибридный режим GPU+CPU: {gpu_blocks}/{total_blocks} блоков на CUDA "
+                f"({gpu_gb:.1f} GiB), {total_blocks - gpu_blocks}/{total_blocks} блоков в RAM на CPU "
+                f"({cpu_gb:.1f} GiB)\n"
+            )
+            out_stream.flush()
+
+    state: dict[str, Any] = {"gpu_blocks": gpu_blocks, "cpu_cache": {}}
+    transformer._photo_video_hybrid_state = state
+
+    def _demote_from(start_idx: int) -> None:
+        prev = state["gpu_blocks"]
+        if start_idx >= prev:
+            return
+        for j in range(start_idx, prev):
+            blocks[j].to(cpu_dev)
+        for mod in exit_mods:
+            mod.to(cpu_dev)
+        state["gpu_blocks"] = start_idx
+        state["cpu_cache"].clear()
+        release_memory()
+        if progress:
+            out_stream.write(
+                f"\n[{stage_label}] CUDA OOM на блоке {start_idx} — перенос блоков "
+                f"{start_idx}..{total_blocks - 1} в RAM на CPU ({start_idx} GPU / {total_blocks - start_idx} CPU)\n"
+            )
+            out_stream.flush()
+
+    for idx, block in enumerate(blocks):
+        orig_forward = block.forward
+
+        def _make_wan_bridge(block_idx: int, fn: Any) -> Any:
+            def _bridged_forward(
+                hidden_states: Any,
+                encoder_hidden_states: Any,
+                temb: Any,
+                rotary_emb: Any,
+            ) -> Any:
+                if block_idx < state["gpu_blocks"] and hidden_states.device.type == "cuda":
+                    try:
+                        return fn(hidden_states, encoder_hidden_states, temb, rotary_emb)
+                    except RuntimeError as exc:
+                        if not _is_cuda_oom(exc):
+                            raise
+                        _demote_from(block_idx)
+
+                # Execute overflow block directly in RAM on CPU; reuse CPU copies of step conditioning
+                # across all consecutive CPU blocks so GPU->CPU transfer happens only once per step.
+                h_cpu = hidden_states if hidden_states.device.type == "cpu" else hidden_states.to(cpu_dev)
+                rot_id = id(rotary_emb[0]) if isinstance(rotary_emb, (tuple, list)) and rotary_emb else id(rotary_emb)
+                cache_key = (id(encoder_hidden_states), id(temb), rot_id)
+                cached = state["cpu_cache"].get(cache_key)
+                if cached is None:
+                    state["cpu_cache"].clear()
+                    enc_cpu = _move_tree_to_device(encoder_hidden_states, cpu_dev)
+                    temb_cpu = _move_tree_to_device(temb, cpu_dev)
+                    rot_cpu = _move_tree_to_device(rotary_emb, cpu_dev)
+                    cached = (enc_cpu, temb_cpu, rot_cpu)
+                    state["cpu_cache"][cache_key] = cached
+                else:
+                    enc_cpu, temb_cpu, rot_cpu = cached
+
+                return fn(h_cpu, enc_cpu, temb_cpu, rot_cpu)
+
+            return _bridged_forward
+
+        block.forward = _make_wan_bridge(idx, orig_forward)
+        block._photo_video_hybrid_wrapped = True
+
+    return (gpu_blocks, total_blocks - gpu_blocks)
 
 
 def _has_block_level_children(module: Any) -> bool:
@@ -1067,21 +1409,16 @@ def encode_prompts_isolated(
         )
         text_encoder.eval()
         if resolved_device == "cuda":
-            # UMT5EncoderModel.forward delegates directly to text_encoder.encoder, whose `.block`
-            # ModuleList contains all 24 transformer blocks (~386 MB each). Offloading `.encoder`
-            # with use_stream=False keeps peak VRAM ~2.5 GB and avoids a 2.1 GB pinned RAM buffer.
-            _attach_cuda_execution(
+            # Split UMT5-XXL across GPU VRAM (prefix) and CPU RAM (overflow tail computed on CPU)
+            # so prompt encoding never OOMs even if VRAM is partially occupied.
+            gpu_blocks, _cpu_blocks = _attach_hybrid_gpu_cpu_umt5(
                 text_encoder,
-                estimated_weight_bytes=11_500_000_000,
                 activation_headroom_bytes=3_000_000_000,
-                offload_type="block_level",
-                use_stream=False,
-                offload_submodule=getattr(text_encoder, "encoder", None),
             )
+            exec_device = torch.device("cuda" if gpu_blocks > 0 else "cpu")
         else:
             text_encoder.to(torch.device("cpu"))
-
-        exec_device = torch.device(resolved_device)
+            exec_device = torch.device("cpu")
 
         def _encode_one(raw_text: str) -> Any:
             cleaned = _clean_t5_prompt(raw_text)
@@ -1097,8 +1434,20 @@ def encode_prompts_isolated(
             input_ids = text_inputs.input_ids.to(exec_device)
             attention_mask = text_inputs.attention_mask.to(exec_device)
             seq_len = int(attention_mask.gt(0).sum(dim=1).item())
-            with torch.inference_mode():
-                hidden = text_encoder(input_ids, attention_mask).last_hidden_state[0]
+            try:
+                with torch.inference_mode():
+                    hidden = text_encoder(input_ids, attention_mask).last_hidden_state[0]
+            except RuntimeError as exc:
+                if exec_device.type != "cuda" or not _is_cuda_oom(exc):
+                    raise
+                strip_model_hooks(text_encoder)
+                text_encoder.to(torch.device("cpu"))
+                release_memory()
+                with torch.inference_mode():
+                    hidden = text_encoder(
+                        text_inputs.input_ids.to("cpu"),
+                        text_inputs.attention_mask.to("cpu"),
+                    ).last_hidden_state[0]
             trimmed = hidden[:seq_len]
             if seq_len < max_sequence_length:
                 pad = trimmed.new_zeros((max_sequence_length - seq_len, trimmed.shape[1]))
@@ -1170,16 +1519,11 @@ def encode_image_isolated(
             local_files_only=True,
         )
         image_encoder.eval()
-        exec_device = torch.device(resolved_device)
-        if resolved_device == "cuda":
-            _attach_cuda_execution(
-                image_encoder,
-                estimated_weight_bytes=1_300_000_000,
-                activation_headroom_bytes=1_000_000_000,
-                offload_type="leaf_level",
-                use_stream=False,
-            )
+        if resolved_device == "cuda" and _get_free_vram_bytes() >= 2_300_000_000:
+            exec_device = torch.device("cuda")
+            image_encoder.to(exec_device)
         else:
+            exec_device = torch.device("cpu")
             image_encoder.to(exec_device)
 
         if last_image is not None:
@@ -1189,10 +1533,24 @@ def encode_image_isolated(
         else:
             images_arg = image
 
-        inputs = image_processor(images=images_arg, return_tensors="pt").to(exec_device)
-        with torch.inference_mode():
-            outputs = image_encoder(**inputs, output_hidden_states=True)
-            image_embeds = outputs.hidden_states[-2].to(device="cpu", dtype=torch.float32)
+        inputs_cpu = image_processor(images=images_arg, return_tensors="pt")
+        inputs = inputs_cpu.to(exec_device)
+        try:
+            with torch.inference_mode():
+                outputs = image_encoder(**inputs, output_hidden_states=True)
+                image_embeds = outputs.hidden_states[-2].to(device="cpu", dtype=torch.float32)
+        except RuntimeError as exc:
+            if exec_device.type != "cuda" or not _is_cuda_oom(exc):
+                raise
+            del inputs, outputs
+            inputs = None
+            outputs = None
+            image_encoder.to(torch.device("cpu"))
+            release_memory()
+            inputs = inputs_cpu.to(torch.device("cpu"))
+            with torch.inference_mode():
+                outputs = image_encoder(**inputs, output_hidden_states=True)
+                image_embeds = outputs.hidden_states[-2].to(device="cpu", dtype=torch.float32)
     finally:
         strip_model_hooks(image_encoder)
         del outputs, inputs, image_encoder, image_processor
@@ -1263,6 +1621,8 @@ def encode_latents_isolated(
             vae.enable_tiling()
         if hasattr(vae, "enable_slicing"):
             vae.enable_slicing()
+        if resolved_device == "cuda" and _get_free_vram_bytes() < 2_500_000_000:
+            exec_device = torch.device("cpu")
         vae.to(exec_device)
 
         scale_temporal = int(getattr(vae.config, "scale_factor_temporal", 4))
@@ -1297,12 +1657,30 @@ def encode_latents_isolated(
             zeros = img_tensor.new_zeros(1, img_tensor.shape[1], num_frames - 2, height, width)
             video_condition = torch.cat([img_tensor, zeros, last_tensor], dim=2)
 
-        with torch.inference_mode():
-            enc_out = vae.encode(video_condition)
-            if hasattr(enc_out, "latent_dist"):
-                latent_condition = enc_out.latent_dist.mode()
-            else:
-                latent_condition = enc_out.latents
+        try:
+            with torch.inference_mode():
+                enc_out = vae.encode(video_condition)
+                if hasattr(enc_out, "latent_dist"):
+                    latent_condition = enc_out.latent_dist.mode()
+                else:
+                    latent_condition = enc_out.latents
+        except RuntimeError as exc:
+            if exec_device.type != "cuda" or not _is_cuda_oom(exc):
+                raise
+            video_condition_cpu = video_condition.to(device="cpu", dtype=torch.float32)
+            del video_condition, enc_out, img_tensor, last_tensor
+            video_condition = video_condition_cpu
+            enc_out = None
+            img_tensor = None
+            last_tensor = None
+            vae.to(torch.device("cpu"))
+            release_memory()
+            with torch.inference_mode():
+                enc_out = vae.encode(video_condition)
+                if hasattr(enc_out, "latent_dist"):
+                    latent_condition = enc_out.latent_dist.mode()
+                else:
+                    latent_condition = enc_out.latents
 
         latent_condition = latent_condition.to(device="cpu", dtype=torch.float32)
         latents_mean = torch.tensor(latents_mean_vals, dtype=torch.float32).view(1, z_dim, 1, 1, 1)
@@ -1465,6 +1843,8 @@ def _run_denoising_loop(
                         encoder_hidden_states_image=image_embeds_dev,
                         return_dict=False,
                     )[0]
+                noise_pred_cpu = noise_pred.to(device="cpu", dtype=torch.float32)
+                del noise_pred
 
                 if do_cfg:
                     with transformer.cache_context("uncond", timestep=t_dev):
@@ -1475,11 +1855,12 @@ def _run_denoising_loop(
                             encoder_hidden_states_image=image_embeds_dev,
                             return_dict=False,
                         )[0]
-                    noise_pred = noise_uncond + guidance_scale * (noise_pred - noise_uncond)
+                    noise_uncond_cpu = noise_uncond.to(device="cpu", dtype=torch.float32)
                     del noise_uncond
+                    noise_pred_cpu = noise_uncond_cpu + guidance_scale * (noise_pred_cpu - noise_uncond_cpu)
+                    del noise_uncond_cpu
 
-                noise_pred_cpu = noise_pred.to(device="cpu", dtype=torch.float32)
-                del latent_model_input, latents_dev, noise_pred
+                del latent_model_input, latents_dev
 
                 latents_cpu = scheduler.step(noise_pred_cpu, t, latents_cpu, return_dict=False)[0]
                 del noise_pred_cpu
@@ -1842,19 +2223,23 @@ def run_denoising_stage_isolated(
         gc.collect()
         _malloc_trim()
 
+        loop_device = resolved_device
         if resolved_device == "cuda":
-            est_bytes = gguf_path.stat().st_size
-            offload_type = _select_transformer_offload_type(latents, spec)
-            # Reserve generous VRAM headroom for 720p video attention activations.
-            # Always keep use_stream=False to avoid holding two transformer blocks in VRAM
-            # simultaneously and fragmenting the CUDA caching allocator via record_stream.
-            _attach_cuda_execution(
+            shape = getattr(latents, "shape", None)
+            is_long_clip = False
+            if shape is not None and len(shape) >= 3:
+                num_latent_frames = int(shape[2])
+                video_frames = max(1, (num_latent_frames - 1) * 4 + 1)
+                is_long_clip = ((video_frames - 1) / max(1, spec.native_fps)) > _LONG_CLIP_DURATION_THRESHOLD_SEC
+            headroom_bytes = (6 if is_long_clip else 4) * 1024**3
+            gpu_blocks, _cpu_blocks = _attach_hybrid_gpu_cpu_wan(
                 transformer,
-                estimated_weight_bytes=est_bytes,
-                activation_headroom_bytes=6 * 1024**3,
-                offload_type=offload_type,
-                use_stream=False,
+                activation_headroom_bytes=headroom_bytes,
+                progress=progress,
+                progress_stream=progress_stream,
+                stage_label=stage_label,
             )
+            loop_device = "cuda" if gpu_blocks > 0 else "cpu"
         else:
             transformer.to(torch.device("cpu"))
 
@@ -1870,7 +2255,7 @@ def run_denoising_stage_isolated(
             scheduler=scheduler,
             timesteps=timesteps,
             guidance_scale=guidance_scale,
-            resolved_device=resolved_device,
+            resolved_device=loop_device,
             compute_dtype=compute_dtype,
             progress=progress,
             progress_stream=progress_stream,
@@ -1925,6 +2310,8 @@ def decode_latents_isolated(
             vae.enable_tiling()
         if hasattr(vae, "enable_slicing"):
             vae.enable_slicing()
+        if resolved_device == "cuda" and _get_free_vram_bytes() < 2_500_000_000:
+            exec_device = torch.device("cpu")
         vae.to(exec_device)
 
         latents_dev = latents.to(device=exec_device, dtype=torch.float32)
@@ -1932,8 +2319,19 @@ def decode_latents_isolated(
         inv_std_t = 1.0 / torch.tensor(latents_std, device=exec_device, dtype=torch.float32).view(1, z_dim, 1, 1, 1)
         latents_dev = latents_dev / inv_std_t + mean_t
 
-        with torch.inference_mode():
-            video = vae.decode(latents_dev, return_dict=False)[0].to(device="cpu")
+        try:
+            with torch.inference_mode():
+                video = vae.decode(latents_dev, return_dict=False)[0].to(device="cpu")
+        except RuntimeError as exc:
+            if exec_device.type != "cuda" or not _is_cuda_oom(exc):
+                raise
+            latents_cpu_scaled = latents_dev.to(device="cpu", dtype=torch.float32)
+            del latents_dev
+            latents_dev = latents_cpu_scaled
+            vae.to(torch.device("cpu"))
+            release_memory()
+            with torch.inference_mode():
+                video = vae.decode(latents_dev, return_dict=False)[0].to(device="cpu")
 
         strip_model_hooks(vae)
         del vae, latents_dev

@@ -1023,8 +1023,9 @@ class TestModelRegistryAndValidation(unittest.TestCase):
 
         lat_5s = torch.zeros((1, 4, 21, 4, 4))
         attach_calls: list[dict[str, object]] = []
+        loop_devices: list[str] = []
 
-        def _fake_attach(mod: object, **kwargs: object) -> bool:
+        def _fake_hybrid(mod: object, **kwargs: object) -> tuple[int, int]:
             attach_calls.append(dict(kwargs))
             # Verify chunked RoPE (float32 freqs + processor) and chunked FFN were installed
             self.assertEqual(tr.rope.freqs_cos.dtype, torch.float32)
@@ -1034,7 +1035,11 @@ class TestModelRegistryAndValidation(unittest.TestCase):
                 model_mod.DEFAULT_ROPE_CHUNK_SIZE,
             )
             self.assertTrue(getattr(tr.blocks[0].ffn, "_photo_video_chunked_ffn", False))
-            return True
+            return (1, 0)
+
+        def _fake_loop(*args: object, **kwargs: object) -> object:
+            loop_devices.append(str(kwargs.get("resolved_device")))
+            return lat_5s
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1044,9 +1049,8 @@ class TestModelRegistryAndValidation(unittest.TestCase):
 
             with (
                 mock.patch.object(model_mod, "resolve_device", return_value="cuda"),
-                mock.patch.object(model_mod, "_get_free_vram_bytes", return_value=15 * 1024**3),
-                mock.patch.object(model_mod, "_attach_cuda_execution", side_effect=_fake_attach),
-                mock.patch.object(model_mod, "_run_denoising_loop", return_value=lat_5s),
+                mock.patch.object(model_mod, "_attach_hybrid_gpu_cpu_wan", side_effect=_fake_hybrid),
+                mock.patch.object(model_mod, "_run_denoising_loop", side_effect=_fake_loop),
                 mock.patch.object(
                     diffusers.WanTransformer3DModel,
                     "from_single_file",
@@ -1072,8 +1076,193 @@ class TestModelRegistryAndValidation(unittest.TestCase):
                 )
 
         self.assertEqual(len(attach_calls), 1)
-        self.assertEqual(attach_calls[0]["use_stream"], False)
-        self.assertEqual(attach_calls[0]["offload_type"], "leaf_level")
+        self.assertEqual(attach_calls[0]["activation_headroom_bytes"], 6 * 1024**3)
+        self.assertEqual(loop_devices, ["cuda"])
+
+    def test_cuda_hybrid_gpu_cpu_wan_split_and_dynamic_oom_demotion(self) -> None:
+        model_mod._preload_cuda_driver()
+        import torch
+
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA GPU not available")
+
+        from diffusers import WanTransformer3DModel
+
+        model_mod.release_memory()
+        baseline_vram = torch.cuda.memory_allocated()
+
+        torch.manual_seed(42)
+        tr = WanTransformer3DModel(
+            patch_size=(1, 2, 2),
+            num_attention_heads=2,
+            attention_head_dim=12,
+            in_channels=12,
+            out_channels=4,
+            text_dim=16,
+            freq_dim=16,
+            ffn_dim=32,
+            num_layers=4,
+            cross_attn_norm=True,
+            qk_norm="rms_norm_across_heads",
+            eps=1e-6,
+            image_dim=None,
+            added_kv_proj_dim=None,
+            rope_max_seq_len=128,
+        ).to(dtype=torch.bfloat16).eval()
+
+        model_mod._enable_chunked_rope(tr, chunk_size=8)
+        model_mod._enable_chunked_ffn(tr, chunk_size=8)
+
+        x_cuda = torch.randn(1, 12, 3, 8, 8, device="cuda", dtype=torch.bfloat16)
+        ts_cuda = torch.tensor([500.0], device="cuda")
+        enc_cuda = torch.randn(1, 6, 16, device="cuda", dtype=torch.bfloat16)
+
+        # Reference output: all 4 blocks on CUDA
+        tr.to("cuda")
+        with torch.inference_mode():
+            ref_out = tr(
+                hidden_states=x_cuda,
+                timestep=ts_cuda,
+                encoder_hidden_states=enc_cuda,
+                return_dict=False,
+            )[0].to("cpu")
+
+        # 1) Static VRAM-budget split: give exact budget for entry + 2 blocks (so blocks 0..1 on CUDA, 2..3 on CPU)
+        tr.to("cpu")
+        entry_bytes = (
+            model_mod._module_bytes(tr.rope)
+            + model_mod._module_bytes(tr.patch_embedding)
+            + model_mod._module_bytes(tr.condition_embedder)
+            + int(tr.scale_shift_table.numel() * tr.scale_shift_table.element_size())
+        )
+        two_blocks_bytes = model_mod._module_bytes(tr.blocks[0]) + model_mod._module_bytes(tr.blocks[1])
+        headroom = 1024
+        budget_for_two = headroom + entry_bytes + two_blocks_bytes + 16
+
+        gpu_n, cpu_n = model_mod._attach_hybrid_gpu_cpu_wan(
+            tr,
+            activation_headroom_bytes=headroom,
+            free_vram_bytes=budget_for_two,
+            progress=False,
+        )
+        self.assertEqual((gpu_n, cpu_n), (2, 2))
+        self.assertEqual(next(tr.blocks[0].parameters()).device.type, "cuda")
+        self.assertEqual(next(tr.blocks[1].parameters()).device.type, "cuda")
+        self.assertEqual(next(tr.blocks[2].parameters()).device.type, "cpu")
+        self.assertEqual(next(tr.blocks[3].parameters()).device.type, "cpu")
+        self.assertEqual(next(tr.proj_out.parameters()).device.type, "cpu")
+
+        with torch.inference_mode():
+            hybrid_out = tr(
+                hidden_states=x_cuda,
+                timestep=ts_cuda,
+                encoder_hidden_states=enc_cuda,
+                return_dict=False,
+            )[0]
+
+        self.assertEqual(hybrid_out.device.type, "cpu")
+        self.assertTrue(torch.isfinite(hybrid_out).all().item())
+        self.assertLess((hybrid_out.float() - ref_out.float()).abs().max().item(), 5e-2)
+
+        # 2) Dynamic runtime CUDA OOM on block 1 -> demotes block 1 to CPU and finishes cleanly!
+        oom_triggered = {"done": False}
+        wrapped_b1 = tr.blocks[1].forward
+
+        def _inject_oom_once(*args: object, **kwargs: object) -> object:
+            if not oom_triggered["done"] and next(tr.blocks[1].parameters()).device.type == "cuda":
+                oom_triggered["done"] = True
+                # Simulate CUDA OOM inside block 1's inner forward by demoting via the bridge
+                raise torch.cuda.OutOfMemoryError("simulated OOM on block 1")
+            return wrapped_b1(*args, **kwargs)
+
+        # Inject OOM right inside the underlying forward of block 1 by re-attaching with a failing block 1
+        model_mod.strip_model_hooks(tr)
+        tr.to("cpu")
+        real_b1_cls_fwd = tr.blocks[1].forward
+        first_cuda_call = {"raised": False}
+
+        def _flaky_b1_fwd(h: torch.Tensor, *args: object, **kwargs: object) -> torch.Tensor:
+            if h.device.type == "cuda" and not first_cuda_call["raised"]:
+                first_cuda_call["raised"] = True
+                raise torch.cuda.OutOfMemoryError("simulated CUDA OOM")
+            return real_b1_cls_fwd(h, *args, **kwargs)
+
+        tr.blocks[1].forward = _flaky_b1_fwd  # type: ignore[method-assign]
+        gpu_n2, cpu_n2 = model_mod._attach_hybrid_gpu_cpu_wan(
+            tr,
+            activation_headroom_bytes=headroom,
+            free_vram_bytes=budget_for_two,
+            progress=False,
+        )
+        self.assertEqual((gpu_n2, cpu_n2), (2, 2))
+        with torch.inference_mode():
+            recovered_out = tr(
+                hidden_states=x_cuda,
+                timestep=ts_cuda,
+                encoder_hidden_states=enc_cuda,
+                return_dict=False,
+            )[0]
+
+        self.assertTrue(first_cuda_call["raised"])
+        self.assertEqual(tr._photo_video_hybrid_state["gpu_blocks"], 1)
+        self.assertEqual(next(tr.blocks[0].parameters()).device.type, "cuda")
+        self.assertEqual(next(tr.blocks[1].parameters()).device.type, "cpu")
+        self.assertTrue(torch.isfinite(recovered_out).all().item())
+        self.assertLess((recovered_out.float() - ref_out.float()).abs().max().item(), 5e-2)
+
+        model_mod.strip_model_hooks(tr)
+        del tr, x_cuda, ts_cuda, enc_cuda, ref_out, hybrid_out, recovered_out
+        model_mod.release_memory()
+        after_vram = torch.cuda.memory_allocated()
+        self.assertLessEqual(after_vram - baseline_vram, 16 * 1024 * 1024)
+
+    def test_cuda_hybrid_gpu_cpu_umt5_split(self) -> None:
+        model_mod._preload_cuda_driver()
+        import torch
+
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA GPU not available")
+
+        from transformers import UMT5Config, UMT5EncoderModel
+
+        torch.manual_seed(7)
+        cfg = UMT5Config(
+            vocab_size=64,
+            d_model=32,
+            d_kv=8,
+            d_ff=64,
+            num_layers=4,
+            num_heads=4,
+        )
+        enc = UMT5EncoderModel(cfg).to(dtype=torch.bfloat16).eval()
+        ids = torch.tensor([[1, 5, 9, 2, 0, 0]], device="cuda")
+        mask = torch.tensor([[1, 1, 1, 1, 0, 0]], device="cuda")
+
+        enc.to("cuda")
+        with torch.inference_mode():
+            ref = enc(ids, mask).last_hidden_state.to("cpu")
+
+        enc.to("cpu")
+        embed_bytes = model_mod._module_bytes(enc.shared)
+        two_blocks = model_mod._module_bytes(enc.encoder.block[0]) + model_mod._module_bytes(enc.encoder.block[1])
+        gpu_n, cpu_n = model_mod._attach_hybrid_gpu_cpu_umt5(
+            enc,
+            activation_headroom_bytes=1024,
+            free_vram_bytes=1024 + embed_bytes + two_blocks + 16,
+        )
+        self.assertEqual((gpu_n, cpu_n), (2, 2))
+        self.assertEqual(next(enc.encoder.block[0].parameters()).device.type, "cuda")
+        self.assertEqual(next(enc.encoder.block[2].parameters()).device.type, "cpu")
+        self.assertEqual(next(enc.encoder.final_layer_norm.parameters()).device.type, "cpu")
+
+        with torch.inference_mode():
+            got = enc(ids, mask).last_hidden_state
+
+        self.assertEqual(got.device.type, "cpu")
+        self.assertLess((got.float() - ref.float()).abs().max().item(), 5e-2)
+        model_mod.strip_model_hooks(enc)
+        del enc, ids, mask, ref, got
+        model_mod.release_memory()
 
     def test_cuda_leaf_offload_with_chunked_ffn_and_zero_vram_leak(self) -> None:
         model_mod._preload_cuda_driver()

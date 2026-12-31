@@ -1073,17 +1073,30 @@ def _attach_hybrid_gpu_cpu_umt5(
     state: dict[str, Any] = {"gpu_blocks": gpu_blocks, "cpu_cache": {}}
     text_encoder._photo_video_hybrid_state = state
 
-    def _demote_from(start_idx: int) -> None:
+    def _evict_tail_for(block_idx: int) -> bool:
+        """Evict trailing GPU blocks to CPU RAM to free VRAM, retrying `block_idx` on CUDA if possible.
+
+        Returns True if `block_idx` remains on GPU and should be retried on CUDA, False if
+        `block_idx` itself had to be demoted to CPU RAM.
+        """
         prev = state["gpu_blocks"]
-        if start_idx >= prev:
-            return
-        for j in range(start_idx, prev):
+        if prev <= block_idx:
+            return False
+        if prev > block_idx + 1:
+            evict_n = max(1, min(4, prev - (block_idx + 1)))
+            new_gpu = prev - evict_n
+            keep_on_gpu = True
+        else:
+            new_gpu = block_idx
+            keep_on_gpu = False
+        for j in range(new_gpu, prev):
             blocks[j].to(cpu_dev)
         if final_norm is not None:
             final_norm.to(cpu_dev)
-        state["gpu_blocks"] = start_idx
+        state["gpu_blocks"] = new_gpu
         state["cpu_cache"].clear()
         release_memory()
+        return keep_on_gpu
 
     for idx, block in enumerate(blocks):
         orig_forward = block.forward
@@ -1095,13 +1108,14 @@ def _attach_hybrid_gpu_cpu_umt5(
                 *args: Any,
                 **kwargs: Any,
             ) -> Any:
-                if block_idx < state["gpu_blocks"] and hidden_states.device.type == "cuda":
+                while block_idx < state["gpu_blocks"] and hidden_states.device.type == "cuda":
                     try:
                         return fn(hidden_states, attention_mask, *args, **kwargs)
                     except RuntimeError as exc:
                         if not _is_cuda_oom(exc):
                             raise
-                        _demote_from(block_idx)
+                        if not _evict_tail_for(block_idx):
+                            break
 
                 # Compute this block in RAM on CPU.
                 h_cpu = hidden_states if hidden_states.device.type == "cpu" else hidden_states.to(cpu_dev)
@@ -1127,6 +1141,167 @@ def _attach_hybrid_gpu_cpu_umt5(
         block._photo_video_hybrid_wrapped = True
 
     return (gpu_blocks, total_blocks - gpu_blocks)
+
+
+def _attach_hybrid_gpu_cpu_clip(
+    image_encoder: Any,
+    *,
+    activation_headroom_bytes: int = 512 * 1024**2,
+    free_vram_bytes: int | None = None,
+) -> tuple[int, int]:
+    """Split CLIPVisionModelWithProjection across GPU VRAM (prefix) and CPU RAM (overflow tail).
+
+    Fills available VRAM first with vision embeddings + prefix encoder layers, placing overflow
+    layers + post_layernorm + visual_projection in RAM computed on CPU, with tail eviction on OOM.
+    """
+    import torch
+
+    vision_model = getattr(image_encoder, "vision_model", None)
+    encoder = getattr(vision_model, "encoder", None) if vision_model is not None else None
+    layers = getattr(encoder, "layers", None) if encoder is not None else None
+    if vision_model is None or encoder is None or layers is None or len(layers) == 0:
+        free_vram = _get_free_vram_bytes() if free_vram_bytes is None else free_vram_bytes
+        if free_vram >= _module_bytes(image_encoder) + activation_headroom_bytes:
+            image_encoder.to(torch.device("cuda"))
+            return (1, 0)
+        image_encoder.to(torch.device("cpu"))
+        return (0, 1)
+
+    total_layers = len(layers)
+    free_vram = _get_free_vram_bytes() if free_vram_bytes is None else free_vram_bytes
+    budget = max(0, free_vram - activation_headroom_bytes)
+
+    entry_mods = [
+        m
+        for m in (
+            getattr(vision_model, "embeddings", None),
+            getattr(vision_model, "pre_layrnorm", None),
+        )
+        if m is not None
+    ]
+    exit_mods = [
+        m
+        for m in (
+            getattr(vision_model, "post_layernorm", None),
+            getattr(image_encoder, "visual_projection", None),
+        )
+        if m is not None
+    ]
+    entry_bytes = sum(_module_bytes(m) for m in entry_mods)
+    exit_bytes = sum(_module_bytes(m) for m in exit_mods)
+    layer_sizes = [_module_bytes(layer) for layer in layers]
+    total_weight_bytes = entry_bytes + exit_bytes + sum(layer_sizes)
+
+    cuda_dev = torch.device("cuda")
+    cpu_dev = torch.device("cpu")
+
+    if budget >= total_weight_bytes:
+        image_encoder.to(cuda_dev)
+        gpu_layers = total_layers
+    elif budget < entry_bytes + layer_sizes[0]:
+        image_encoder.to(cpu_dev)
+        return (0, total_layers)
+    else:
+        used = entry_bytes
+        gpu_layers = 0
+        for lsize in layer_sizes:
+            if used + lsize <= budget:
+                used += lsize
+                gpu_layers += 1
+            else:
+                break
+
+        image_encoder.to(cpu_dev)
+        for mod in entry_mods:
+            mod.to(cuda_dev)
+        for i in range(gpu_layers):
+            layers[i].to(cuda_dev)
+        if gpu_layers == total_layers:
+            for mod in exit_mods:
+                mod.to(cuda_dev)
+
+    state: dict[str, Any] = {"gpu_blocks": gpu_layers, "cpu_cache": {}}
+    image_encoder._photo_video_hybrid_state = state
+
+    def _evict_tail_for(layer_idx: int) -> bool:
+        prev = state["gpu_blocks"]
+        if prev <= layer_idx:
+            return False
+        if prev > layer_idx + 1:
+            evict_n = max(1, min(4, prev - (layer_idx + 1)))
+            new_gpu = prev - evict_n
+            keep_on_gpu = True
+        else:
+            new_gpu = layer_idx
+            keep_on_gpu = False
+        for j in range(new_gpu, prev):
+            layers[j].to(cpu_dev)
+        for mod in exit_mods:
+            mod.to(cpu_dev)
+        state["gpu_blocks"] = new_gpu
+        state["cpu_cache"].clear()
+        release_memory()
+        return keep_on_gpu
+
+    for idx, layer in enumerate(layers):
+        orig_forward = layer.forward
+
+        def _make_clip_bridge(layer_idx: int, fn: Any) -> Any:
+            def _bridged_forward(
+                hidden_states: Any,
+                attention_mask: Any = None,
+                *args: Any,
+                **kwargs: Any,
+            ) -> Any:
+                while layer_idx < state["gpu_blocks"] and hidden_states.device.type == "cuda":
+                    try:
+                        return fn(hidden_states, attention_mask, *args, **kwargs)
+                    except RuntimeError as exc:
+                        if not _is_cuda_oom(exc):
+                            raise
+                        if not _evict_tail_for(layer_idx):
+                            break
+
+                h_cpu = hidden_states if hidden_states.device.type == "cpu" else hidden_states.to(cpu_dev)
+                mask_cpu = _move_tree_to_device(attention_mask, cpu_dev)
+                args_cpu = _move_tree_to_device(args, cpu_dev)
+                kwargs_cpu = _move_tree_to_device(kwargs, cpu_dev)
+                return fn(h_cpu, mask_cpu, *args_cpu, **kwargs_cpu)
+
+            return _bridged_forward
+
+        layer.forward = _make_clip_bridge(idx, orig_forward)
+        layer._photo_video_hybrid_wrapped = True
+
+    return (gpu_layers, total_layers - gpu_layers)
+
+
+def _estimate_wan_activation_headroom_bytes(latents: Any, transformer: Any) -> int:
+    """Estimate minimal CUDA activation headroom so VRAM is packed maximally with GPU blocks.
+
+    With expandable_segments, chunked RoPE (16k), and chunked FFN (16k), peak per-block activation
+    VRAM is dominated by hidden_states + Q/K/V + attention output (~5 * seq_len * inner_dim * 2B).
+    """
+    base_bytes = int(1.5 * 1024**3)
+    shape = getattr(latents, "shape", None)
+    if shape is None or len(shape) < 5:
+        return int(2.5 * 1024**3)
+
+    cfg = getattr(transformer, "config", None)
+    patch_size = getattr(cfg, "patch_size", (1, 2, 2))
+    p_t, p_h, p_w = int(patch_size[0]), int(patch_size[1]), int(patch_size[2])
+    num_heads = int(getattr(cfg, "num_attention_heads", 40))
+    head_dim = int(getattr(cfg, "attention_head_dim", 128))
+    inner_dim = num_heads * head_dim
+
+    ppf = max(1, int(shape[2]) // max(1, p_t))
+    pph = max(1, int(shape[3]) // max(1, p_h))
+    ppw = max(1, int(shape[4]) // max(1, p_w))
+    seq_len = ppf * pph * ppw
+
+    est_act_bytes = 5 * seq_len * inner_dim * 2
+    headroom = base_bytes + est_act_bytes
+    return max(int(1.5 * 1024**3), min(headroom, int(4.5 * 1024**3)))
 
 
 def _attach_hybrid_gpu_cpu_wan(
@@ -1187,20 +1362,27 @@ def _attach_hybrid_gpu_cpu_wan(
     if budget >= total_weight_bytes:
         transformer.to(cuda_dev)
         gpu_blocks = total_blocks
-    elif budget < entry_bytes + block_sizes[0]:
-        transformer.to(cpu_dev)
-        if progress:
-            out_stream.write(
-                f"[{stage_label}] Недостаточно свободной VRAM ({free_vram / 1024**3:.1f} GiB) — "
-                f"расчёт трансформера в RAM на CPU (0/{total_blocks} GPU, {total_blocks}/{total_blocks} CPU)\n"
-            )
-            out_stream.flush()
-        return (0, total_blocks)
     else:
+        # Ollama-style greedy VRAM packing: fill available VRAM first with entry + as many
+        # prefix blocks as fit (even if free VRAM is small, e.g. 2-4 GiB), and put the overflow
+        # tail in RAM to compute directly on CPU together with the GPU prefix.
+        effective_budget = budget if budget >= entry_bytes + block_sizes[0] else max(
+            0, free_vram - min(activation_headroom_bytes, int(1.0 * 1024**3))
+        )
+        if effective_budget < entry_bytes + block_sizes[0]:
+            transformer.to(cpu_dev)
+            if progress:
+                out_stream.write(
+                    f"[{stage_label}] Недостаточно свободной VRAM ({free_vram / 1024**3:.1f} GiB) — "
+                    f"расчёт трансформера в RAM на CPU (0/{total_blocks} GPU, {total_blocks}/{total_blocks} CPU)\n"
+                )
+                out_stream.flush()
+            return (0, total_blocks)
+
         used = entry_bytes
         gpu_blocks = 0
         for bsize in block_sizes:
-            if used + bsize <= budget:
+            if used + bsize <= effective_budget:
                 used += bsize
                 gpu_blocks += 1
             else:
@@ -1226,7 +1408,7 @@ def _attach_hybrid_gpu_cpu_wan(
             gpu_gb = (entry_bytes + sum(block_sizes[:gpu_blocks])) / 1024**3
             cpu_gb = (exit_bytes + sum(block_sizes[gpu_blocks:])) / 1024**3
             out_stream.write(
-                f"[{stage_label}] Гибридный режим GPU+CPU: {gpu_blocks}/{total_blocks} блоков на CUDA "
+                f"[{stage_label}] Гибридный режим GPU+CPU (VRAM → RAM): {gpu_blocks}/{total_blocks} блоков в VRAM "
                 f"({gpu_gb:.1f} GiB), {total_blocks - gpu_blocks}/{total_blocks} блоков в RAM на CPU "
                 f"({cpu_gb:.1f} GiB)\n"
             )
@@ -1235,23 +1417,38 @@ def _attach_hybrid_gpu_cpu_wan(
     state: dict[str, Any] = {"gpu_blocks": gpu_blocks, "cpu_cache": {}}
     transformer._photo_video_hybrid_state = state
 
-    def _demote_from(start_idx: int) -> None:
+    def _evict_tail_for(block_idx: int) -> bool:
+        """Evict trailing GPU blocks from the END to CPU RAM so `block_idx` can retry on CUDA.
+
+        Prevents collapsing to 0% GPU when an early block (e.g. block 0) hits OOM simply because
+        too many trailing blocks are parked in VRAM. Only demotes `block_idx` itself to CPU when
+        it is the very last remaining GPU block.
+        """
         prev = state["gpu_blocks"]
-        if start_idx >= prev:
-            return
-        for j in range(start_idx, prev):
+        if prev <= block_idx:
+            return False
+        if prev > block_idx + 1:
+            evict_n = max(1, min(4, prev - (block_idx + 1)))
+            new_gpu = prev - evict_n
+            keep_on_gpu = True
+        else:
+            new_gpu = block_idx
+            keep_on_gpu = False
+
+        for j in range(new_gpu, prev):
             blocks[j].to(cpu_dev)
         for mod in exit_mods:
             mod.to(cpu_dev)
-        state["gpu_blocks"] = start_idx
+        state["gpu_blocks"] = new_gpu
         state["cpu_cache"].clear()
         release_memory()
         if progress:
             out_stream.write(
-                f"\n[{stage_label}] CUDA OOM на блоке {start_idx} — перенос блоков "
-                f"{start_idx}..{total_blocks - 1} в RAM на CPU ({start_idx} GPU / {total_blocks - start_idx} CPU)\n"
+                f"\n[{stage_label}] CUDA OOM на блоке {block_idx} — перенос хвостовых блоков "
+                f"{new_gpu}..{prev - 1} в RAM на CPU ({new_gpu} GPU / {total_blocks - new_gpu} CPU)\n"
             )
             out_stream.flush()
+        return keep_on_gpu
 
     for idx, block in enumerate(blocks):
         orig_forward = block.forward
@@ -1263,13 +1460,14 @@ def _attach_hybrid_gpu_cpu_wan(
                 temb: Any,
                 rotary_emb: Any,
             ) -> Any:
-                if block_idx < state["gpu_blocks"] and hidden_states.device.type == "cuda":
+                while block_idx < state["gpu_blocks"] and hidden_states.device.type == "cuda":
                     try:
                         return fn(hidden_states, encoder_hidden_states, temb, rotary_emb)
                     except RuntimeError as exc:
                         if not _is_cuda_oom(exc):
                             raise
-                        _demote_from(block_idx)
+                        if not _evict_tail_for(block_idx):
+                            break
 
                 # Execute overflow block directly in RAM on CPU; reuse CPU copies of step conditioning
                 # across all consecutive CPU blocks so GPU->CPU transfer happens only once per step.
@@ -1410,10 +1608,10 @@ def encode_prompts_isolated(
         text_encoder.eval()
         if resolved_device == "cuda":
             # Split UMT5-XXL across GPU VRAM (prefix) and CPU RAM (overflow tail computed on CPU)
-            # so prompt encoding never OOMs even if VRAM is partially occupied.
+            # with minimal 1.5 GiB activation headroom so VRAM fills first (Ollama-style).
             gpu_blocks, _cpu_blocks = _attach_hybrid_gpu_cpu_umt5(
                 text_encoder,
-                activation_headroom_bytes=3_000_000_000,
+                activation_headroom_bytes=int(1.5 * 1024**3),
             )
             exec_device = torch.device("cuda" if gpu_blocks > 0 else "cpu")
         else:
@@ -1519,9 +1717,12 @@ def encode_image_isolated(
             local_files_only=True,
         )
         image_encoder.eval()
-        if resolved_device == "cuda" and _get_free_vram_bytes() >= 2_300_000_000:
-            exec_device = torch.device("cuda")
-            image_encoder.to(exec_device)
+        if resolved_device == "cuda":
+            gpu_layers, _cpu_layers = _attach_hybrid_gpu_cpu_clip(
+                image_encoder,
+                activation_headroom_bytes=512 * 1024**2,
+            )
+            exec_device = torch.device("cuda" if gpu_layers > 0 else "cpu")
         else:
             exec_device = torch.device("cpu")
             image_encoder.to(exec_device)
@@ -2225,13 +2426,7 @@ def run_denoising_stage_isolated(
 
         loop_device = resolved_device
         if resolved_device == "cuda":
-            shape = getattr(latents, "shape", None)
-            is_long_clip = False
-            if shape is not None and len(shape) >= 3:
-                num_latent_frames = int(shape[2])
-                video_frames = max(1, (num_latent_frames - 1) * 4 + 1)
-                is_long_clip = ((video_frames - 1) / max(1, spec.native_fps)) > _LONG_CLIP_DURATION_THRESHOLD_SEC
-            headroom_bytes = (6 if is_long_clip else 4) * 1024**3
+            headroom_bytes = _estimate_wan_activation_headroom_bytes(latents, transformer)
             gpu_blocks, _cpu_blocks = _attach_hybrid_gpu_cpu_wan(
                 transformer,
                 activation_headroom_bytes=headroom_bytes,

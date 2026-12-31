@@ -392,12 +392,48 @@ class TestRewritePromptIsolated(unittest.TestCase):
             self.assertEqual(captured_load_kwargs.get("device_map"), "auto")
             self.assertEqual(captured_load_kwargs.get("dtype"), torch.bfloat16)
             self.assertIn("max_memory", captured_load_kwargs)
-            self.assertEqual(captured_load_kwargs["max_memory"][0], "11GiB")  # type: ignore[index]
+            self.assertEqual(captured_load_kwargs["max_memory"][0], "12GiB")  # type: ignore[index]
             offload_folder = captured_load_kwargs.get("offload_folder")
             self.assertIsInstance(offload_folder, str)
             self.assertFalse(Path(str(offload_folder)).exists())
             strip_mock.assert_called_once()
             release_mock.assert_called_once()
+
+            # Simulate CUDA OOM on first generate -> steps down GPU budget (12GiB -> 10GiB) keeping GPU+CPU split!
+            seen_gpu_budgets: list[str] = []
+
+            class _OomOnceModel(_FakeModel):
+                def __init__(self, fail: bool) -> None:
+                    self._fail = fail
+
+                def generate(self, **kwargs: object) -> torch.Tensor:
+                    if self._fail:
+                        raise torch.cuda.OutOfMemoryError("simulated VLM OOM at 12GiB")
+                    return super().generate(**kwargs)
+
+            def _stepdown_from_pretrained(_path: str, **kwargs: object) -> _FakeModel:
+                mm = kwargs.get("max_memory")
+                if isinstance(mm, dict) and 0 in mm:
+                    seen_gpu_budgets.append(str(mm[0]))
+                return _OomOnceModel(fail=(len(seen_gpu_budgets) == 1))
+
+            with (
+                mock.patch("photo_video.rewriter.resolve_device", return_value="cuda"),
+                mock.patch("photo_video.rewriter._get_free_vram_bytes", return_value=15_200_000_000),
+                mock.patch("photo_video.rewriter._estimate_bundle_weight_bytes", return_value=16_600_000_000),
+                mock.patch.object(Qwen2_5_VLForConditionalGeneration, "from_pretrained", side_effect=_stepdown_from_pretrained),
+                mock.patch("photo_video.rewriter.release_memory"),
+            ):
+                out_step = rewrite_prompt_isolated(
+                    bundle,
+                    photo,
+                    "clouds",
+                    device="cuda",
+                    min_pixels=56 * 56,
+                    max_pixels=224 * 224,
+                )
+            self.assertEqual(out_step, "Fixed static camera")
+            self.assertEqual(seen_gpu_budgets, ["12GiB", "10GiB"])
 
             # Simulate meta-device first param (disk offload) -> input device falls back to CPU, never 'meta'
             class _MetaParam:

@@ -402,31 +402,46 @@ def rewrite_prompt_isolated(
             "local_files_only": True,
         }
 
+        gpu_gib_active = 0
+        cpu_gib = _get_cpu_memory_budget_gib()
+
+        def _load_vlm_for_gpu_budget(target_gpu_gib: int, *, full_gpu: bool = False) -> Any:
+            nonlocal offload_tmpdir
+            kw = dict(load_kwargs)
+            if full_gpu:
+                kw["dtype"] = torch.bfloat16
+                loaded = Qwen2_5_VLForConditionalGeneration.from_pretrained(str(model_root), **kw)
+                loaded.to(torch.device("cuda"))
+                return loaded
+            if target_gpu_gib >= 1:
+                if offload_tmpdir is None:
+                    offload_tmpdir = tempfile.TemporaryDirectory(prefix="photo_video_vlm_offload_")
+                kw["dtype"] = torch.bfloat16
+                kw["device_map"] = "auto"
+                kw["max_memory"] = {0: f"{target_gpu_gib}GiB", "cpu": f"{cpu_gib}GiB"}
+                kw["offload_folder"] = offload_tmpdir.name
+                return Qwen2_5_VLForConditionalGeneration.from_pretrained(str(model_root), **kw)
+            kw["dtype"] = torch.float32
+            loaded = Qwen2_5_VLForConditionalGeneration.from_pretrained(str(model_root), **kw)
+            loaded.to(torch.device("cpu"))
+            return loaded
+
         if resolved_device == "cuda":
             est_weight_bytes = _estimate_bundle_weight_bytes(model_root)
             free_vram = _get_free_vram_bytes()
-            headroom_bytes = 3 * 1024**3
+            headroom_bytes = int(2.0 * 1024**3)
             if free_vram >= est_weight_bytes + headroom_bytes:
-                load_kwargs["dtype"] = torch.bfloat16
-                model = Qwen2_5_VLForConditionalGeneration.from_pretrained(str(model_root), **load_kwargs)
-                model.to(torch.device("cuda"))
-            elif free_vram >= 5 * 1024**3:
-                gpu_gib = max(1, int((free_vram - headroom_bytes) // (1024**3)))
-                cpu_gib = _get_cpu_memory_budget_gib()
-                offload_tmpdir = tempfile.TemporaryDirectory(prefix="photo_video_vlm_offload_")
-                load_kwargs["dtype"] = torch.bfloat16
-                load_kwargs["device_map"] = "auto"
-                load_kwargs["max_memory"] = {0: f"{gpu_gib}GiB", "cpu": f"{cpu_gib}GiB"}
-                load_kwargs["offload_folder"] = offload_tmpdir.name
-                model = Qwen2_5_VLForConditionalGeneration.from_pretrained(str(model_root), **load_kwargs)
+                gpu_gib_active = max(1, int((free_vram - headroom_bytes) // (1024**3)))
+                model = _load_vlm_for_gpu_budget(gpu_gib_active, full_gpu=True)
+            elif free_vram >= int(2.5 * 1024**3):
+                # Ollama-style GPU+CPU split: fill available VRAM first, place overflow layers in RAM/CPU.
+                gpu_gib_active = max(1, int((free_vram - headroom_bytes) // (1024**3)))
+                model = _load_vlm_for_gpu_budget(gpu_gib_active, full_gpu=False)
             else:
-                load_kwargs["dtype"] = torch.float32
-                model = Qwen2_5_VLForConditionalGeneration.from_pretrained(str(model_root), **load_kwargs)
-                model.to(torch.device("cpu"))
+                gpu_gib_active = 0
+                model = _load_vlm_for_gpu_budget(0, full_gpu=False)
         else:
-            load_kwargs["dtype"] = torch.float32
-            model = Qwen2_5_VLForConditionalGeneration.from_pretrained(str(model_root), **load_kwargs)
-            model.to(torch.device("cpu"))
+            model = _load_vlm_for_gpu_budget(0, full_gpu=False)
 
         model.eval()
 
@@ -484,54 +499,37 @@ def rewrite_prompt_isolated(
 
         mm_token_type_ids = (tok_inputs["input_ids"] == image_token_id).to(dtype=torch.int32)
         inputs_cpu = {**tok_inputs, **img_inputs, "mm_token_type_ids": mm_token_type_ids}
-        input_device = _resolve_model_input_device(model)
-        inputs = {k: (v.to(input_device) if hasattr(v, "to") else v) for k, v in inputs_cpu.items()}
 
-        if seed is not None:
-            torch.manual_seed(seed)
-
-        try:
-            with torch.inference_mode():
-                out_ids = model.generate(
-                    **inputs,
-                    max_new_tokens=max_new_tokens,
-                    do_sample=False,
-                    temperature=None,
-                    top_p=None,
-                    top_k=None,
-                    repetition_penalty=1.05,
-                )
-        except RuntimeError as exc:
-            if resolved_device != "cuda" or not _is_cuda_oom(exc):
-                raise
-            # CUDA OOM during VLM generation: unload GPU shards and complete on CPU in RAM.
-            strip_model_hooks(model)
-            del out_ids, inputs, model
-            out_ids = None
-            inputs = None
-            model = None
-            release_memory()
-            model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
-                str(model_root),
-                dtype=torch.float32,
-                low_cpu_mem_usage=True,
-                local_files_only=True,
-            )
-            model.eval()
-            model.to(torch.device("cpu"))
-            inputs = {k: (v.to("cpu") if hasattr(v, "to") else v) for k, v in inputs_cpu.items()}
+        while True:
+            input_device = _resolve_model_input_device(model)
+            inputs = {k: (v.to(input_device) if hasattr(v, "to") else v) for k, v in inputs_cpu.items()}
             if seed is not None:
                 torch.manual_seed(seed)
-            with torch.inference_mode():
-                out_ids = model.generate(
-                    **inputs,
-                    max_new_tokens=max_new_tokens,
-                    do_sample=False,
-                    temperature=None,
-                    top_p=None,
-                    top_k=None,
-                    repetition_penalty=1.05,
-                )
+            try:
+                with torch.inference_mode():
+                    out_ids = model.generate(
+                        **inputs,
+                        max_new_tokens=max_new_tokens,
+                        do_sample=False,
+                        temperature=None,
+                        top_p=None,
+                        top_k=None,
+                        repetition_penalty=1.05,
+                    )
+                break
+            except RuntimeError as exc:
+                if resolved_device != "cuda" or gpu_gib_active <= 0 or not _is_cuda_oom(exc):
+                    raise
+                # Step down VRAM budget progressively (keeping GPU+CPU hybrid split) before pure CPU.
+                gpu_gib_active = max(0, gpu_gib_active - 2)
+                strip_model_hooks(model)
+                del out_ids, inputs, model
+                out_ids = None
+                inputs = None
+                model = None
+                release_memory()
+                model = _load_vlm_for_gpu_budget(gpu_gib_active, full_gpu=False)
+                model.eval()
 
         prompt_len = int(inputs["input_ids"].shape[1])
         generated_ids = out_ids[:, prompt_len:]

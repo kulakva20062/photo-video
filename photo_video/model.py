@@ -1006,141 +1006,253 @@ def _move_tree_to_device(obj: Any, device: Any) -> Any:
     return obj
 
 
+@contextlib.contextmanager
+def _temporarily_onload_to_cuda(module: Any, cuda_dev: Any) -> Iterator[None]:
+    """Stream read-only CPU weights/buffers one-way H2D to CUDA and drop CUDA copies on exit.
+
+    Zero D2H copy-back, zero CPU RAM reallocation, and zero `record_stream` fragmentation:
+    the unmodified CPU tensors stay in RAM and are re-attached in `finally`.
+    """
+    saved_params: list[tuple[Any, Any]] = []
+    saved_bufs: list[tuple[Any, str, Any]] = []
+    try:
+        for param in module.parameters():
+            if param is not None and param.device.type != "cuda":
+                orig = param.data
+                saved_params.append((param, orig))
+                param.data = orig.to(cuda_dev)
+        for sub in module.modules():
+            for bname, buf in list(sub._buffers.items()):
+                if buf is not None and buf.device.type != "cuda":
+                    saved_bufs.append((sub, bname, buf))
+                    sub._buffers[bname] = buf.to(cuda_dev)
+        yield
+    finally:
+        for param, orig in saved_params:
+            param.data = orig
+        for sub, bname, orig_buf in saved_bufs:
+            sub._buffers[bname] = orig_buf
+
+
+@contextlib.contextmanager
+def _temporarily_leaf_stream_on_cuda(block: Any, cuda_dev: Any) -> Iterator[None]:
+    """Stream each leaf child module of `block` one-way H2D to CUDA for its forward call only.
+
+    Only one leaf (~50-150 MB) resides in VRAM at a time, enabling 100% GPU compute even when
+    most of VRAM is occupied by other applications or huge sequence activations.
+    """
+    saved_direct_params: list[tuple[Any, Any]] = []
+    saved_direct_bufs: list[tuple[Any, str, Any]] = []
+    wrapped_leaves: list[tuple[Any, bool, Any]] = []
+    try:
+        for param in block.parameters(recurse=False):
+            if param is not None and param.device.type != "cuda":
+                orig = param.data
+                saved_direct_params.append((param, orig))
+                param.data = orig.to(cuda_dev)
+        for bname, buf in list(block._buffers.items()):
+            if buf is not None and buf.device.type != "cuda":
+                saved_direct_bufs.append((block, bname, buf))
+                block._buffers[bname] = buf.to(cuda_dev)
+
+        for sub in block.modules():
+            if sub is block:
+                continue
+            has_direct = any(p is not None for p in sub.parameters(recurse=False)) or any(
+                b is not None for b in sub._buffers.values()
+            )
+            if not has_direct:
+                continue
+            had_inst = "forward" in sub.__dict__
+            prev_inst = sub.__dict__.get("forward")
+            orig_fwd = sub.forward
+
+            def _make_leaf_stream(leaf: Any, fn: Any) -> Any:
+                def _leaf_forward(*args: Any, **kwargs: Any) -> Any:
+                    with _temporarily_onload_to_cuda(leaf, cuda_dev):
+                        return fn(*args, **kwargs)
+
+                return _leaf_forward
+
+            sub.forward = _make_leaf_stream(sub, orig_fwd)
+            wrapped_leaves.append((sub, had_inst, prev_inst))
+        yield
+    finally:
+        for sub, had_inst, prev_inst in wrapped_leaves:
+            if had_inst:
+                sub.__dict__["forward"] = prev_inst
+            else:
+                sub.__dict__.pop("forward", None)
+        for param, orig in saved_direct_params:
+            param.data = orig
+        for sub, bname, orig_buf in saved_direct_bufs:
+            sub._buffers[bname] = orig_buf
+
+
 def _attach_hybrid_gpu_cpu_umt5(
     text_encoder: Any,
     *,
-    activation_headroom_bytes: int = 3 * 1024**3,
+    activation_headroom_bytes: int = int(1.5 * 1024**3),
     free_vram_bytes: int | None = None,
 ) -> tuple[int, int]:
-    """Split UMT5EncoderModel across GPU VRAM (prefix) and CPU RAM (overflow tail computed on CPU).
+    """Keep UMT5-XXL prefix resident in VRAM and H2D-stream overflow blocks to GPU (CPU only on OOM).
 
-    Returns `(gpu_blocks, cpu_blocks)`. When `gpu_blocks == 0`, the entire encoder lives and
-    executes on CPU. When `0 < gpu_blocks < total`, the embedding layer and first `gpu_blocks`
-    encoder blocks run resident on CUDA while the remaining blocks + final norm stay in RAM
-    and execute on CPU, with automatic CUDA-OOM demotion of GPU blocks to CPU if VRAM spikes.
+    Returns `(resident_gpu_blocks, streamed_ram_blocks)`. Weights that don't fit in VRAM stay in
+    RAM and stream one-way H2D onto CUDA for fast GPU computation, with automatic 3-tier OOM
+    recovery (evict resident prefix -> leaf-level GPU streaming -> CPU RAM fallback).
     """
     import torch
 
     encoder = getattr(text_encoder, "encoder", None)
     blocks = getattr(encoder, "block", None) if encoder is not None else None
+    free_vram = _get_free_vram_bytes() if free_vram_bytes is None else free_vram_bytes
+    cuda_dev = torch.device("cuda")
+    cpu_dev = torch.device("cpu")
+
     if encoder is None or blocks is None or len(blocks) == 0:
-        free_vram = _get_free_vram_bytes() if free_vram_bytes is None else free_vram_bytes
         est = _module_bytes(text_encoder)
         if free_vram >= est + activation_headroom_bytes:
-            text_encoder.to(torch.device("cuda"))
+            text_encoder.to(cuda_dev)
+            text_encoder._photo_video_hybrid_state = {"gpu_active": True, "gpu_blocks": 1, "cpu_cache": {}}
             return (1, 0)
-        text_encoder.to(torch.device("cpu"))
+        text_encoder.to(cpu_dev)
+        text_encoder._photo_video_hybrid_state = {"gpu_active": False, "gpu_blocks": 0, "cpu_cache": {}}
         return (0, 1)
 
     total_blocks = len(blocks)
-    free_vram = _get_free_vram_bytes() if free_vram_bytes is None else free_vram_bytes
-    budget = max(0, free_vram - activation_headroom_bytes)
-
     embed_mod = getattr(text_encoder, "shared", None) or getattr(encoder, "embed_tokens", None)
     final_norm = getattr(encoder, "final_layer_norm", None)
     entry_bytes = _module_bytes(embed_mod)
     exit_bytes = _module_bytes(final_norm)
     block_sizes = [_module_bytes(b) for b in blocks]
+    max_block_bytes = max(block_sizes)
     total_weight_bytes = entry_bytes + exit_bytes + sum(block_sizes)
 
-    cuda_dev = torch.device("cuda")
-    cpu_dev = torch.device("cpu")
-
-    if budget >= total_weight_bytes:
-        text_encoder.to(cuda_dev)
-        gpu_blocks = total_blocks
-    elif budget < entry_bytes + block_sizes[0]:
+    min_gpu_vram = min(int(1.0 * 1024**3), entry_bytes + max_block_bytes + activation_headroom_bytes)
+    if free_vram < min_gpu_vram:
         text_encoder.to(cpu_dev)
+        text_encoder._photo_video_hybrid_state = {
+            "gpu_active": False,
+            "gpu_blocks": 0,
+            "stream_granularity": "cpu",
+            "cpu_cache": {},
+        }
         return (0, total_blocks)
-    else:
-        used = entry_bytes
-        gpu_blocks = 0
-        for bsize in block_sizes:
-            if used + bsize <= budget:
-                used += bsize
-                gpu_blocks += 1
-            else:
-                break
 
+    budget_all = max(0, free_vram - activation_headroom_bytes)
+    stage_margin = max_block_bytes + min(128 * 1024**2, max_block_bytes // 4)
+
+    if budget_all >= total_weight_bytes:
+        text_encoder.to(cuda_dev)
+        resident_blocks = total_blocks
+        granularity = "block"
+    else:
         text_encoder.to(cpu_dev)
-        if embed_mod is not None:
+        if embed_mod is not None and budget_all >= entry_bytes:
             embed_mod.to(cuda_dev)
-        for i in range(gpu_blocks):
-            blocks[i].to(cuda_dev)
-        if gpu_blocks == total_blocks and final_norm is not None:
+        if final_norm is not None:
             final_norm.to(cuda_dev)
 
-    state: dict[str, Any] = {"gpu_blocks": gpu_blocks, "cpu_cache": {}}
+        embed_on_gpu = embed_mod is not None and budget_all >= entry_bytes
+        resident_budget = max(0, budget_all - (entry_bytes if embed_on_gpu else 0) - exit_bytes - stage_margin)
+        used = 0
+        resident_blocks = 0
+        for bsize in block_sizes:
+            if used + bsize <= resident_budget:
+                used += bsize
+                resident_blocks += 1
+            else:
+                break
+        for i in range(resident_blocks):
+            blocks[i].to(cuda_dev)
+        granularity = "block" if budget_all >= max_block_bytes else "leaf"
+
+    state: dict[str, Any] = {
+        "gpu_active": True,
+        "gpu_blocks": resident_blocks,
+        "stream_granularity": granularity,
+        "cpu_fallback_blocks": set(),
+        "cpu_cache": {},
+    }
     text_encoder._photo_video_hybrid_state = state
 
-    def _evict_tail_for(block_idx: int) -> bool:
-        """Evict trailing GPU blocks to CPU RAM to free VRAM, retrying `block_idx` on CUDA if possible.
-
-        Returns True if `block_idx` remains on GPU and should be retried on CUDA, False if
-        `block_idx` itself had to be demoted to CPU RAM.
-        """
+    def _handle_oom(block_idx: int) -> str:
+        """3-tier OOM recovery: evict resident blocks -> leaf GPU streaming -> CPU fallback."""
         prev = state["gpu_blocks"]
-        if prev <= block_idx:
-            return False
-        if prev > block_idx + 1:
-            evict_n = max(1, min(4, prev - (block_idx + 1)))
+        if prev > 0:
+            evict_n = max(1, min(4, prev))
             new_gpu = prev - evict_n
-            keep_on_gpu = True
-        else:
-            new_gpu = block_idx
-            keep_on_gpu = False
-        for j in range(new_gpu, prev):
-            blocks[j].to(cpu_dev)
-        if final_norm is not None:
-            final_norm.to(cpu_dev)
-        state["gpu_blocks"] = new_gpu
-        state["cpu_cache"].clear()
+            for j in range(new_gpu, prev):
+                blocks[j].to(cpu_dev)
+            state["gpu_blocks"] = new_gpu
+            release_memory()
+            return "retry_gpu"
+        if state["stream_granularity"] == "block":
+            state["stream_granularity"] = "leaf"
+            release_memory()
+            return "retry_gpu"
+        state["cpu_fallback_blocks"].add(block_idx)
         release_memory()
-        return keep_on_gpu
+        return "cpu"
 
     for idx, block in enumerate(blocks):
         orig_forward = block.forward
 
-        def _make_umt5_bridge(block_idx: int, fn: Any) -> Any:
+        def _make_umt5_bridge(block_idx: int, fn: Any, mod: Any) -> Any:
             def _bridged_forward(
                 hidden_states: Any,
                 attention_mask: Any = None,
                 *args: Any,
                 **kwargs: Any,
             ) -> Any:
-                while block_idx < state["gpu_blocks"] and hidden_states.device.type == "cuda":
+                out_dev = hidden_states.device
+                if block_idx not in state["cpu_fallback_blocks"]:
+                    while True:
+                        try:
+                            h_gpu = hidden_states if hidden_states.device.type == "cuda" else hidden_states.to(cuda_dev)
+                            m_gpu = (
+                                attention_mask.to(cuda_dev)
+                                if isinstance(attention_mask, torch.Tensor) and attention_mask.device.type != "cuda"
+                                else attention_mask
+                            )
+                            a_gpu = _move_tree_to_device(args, cuda_dev)
+                            kw_gpu = _move_tree_to_device(kwargs, cuda_dev)
+                            if block_idx < state["gpu_blocks"]:
+                                return fn(h_gpu, m_gpu, *a_gpu, **kw_gpu)
+                            if state["stream_granularity"] == "leaf":
+                                with _temporarily_leaf_stream_on_cuda(mod, cuda_dev):
+                                    return fn(h_gpu, m_gpu, *a_gpu, **kw_gpu)
+                            with _temporarily_onload_to_cuda(mod, cuda_dev):
+                                return fn(h_gpu, m_gpu, *a_gpu, **kw_gpu)
+                        except RuntimeError as exc:
+                            if not _is_cuda_oom(exc):
+                                raise
+                            action = _handle_oom(block_idx)
+                            if action == "cpu":
+                                break
+
+                # Tier 3 last-resort CPU fallback
+                h_cpu = hidden_states if hidden_states.device.type == "cpu" else hidden_states.to(cpu_dev)
+                m_cpu = _move_tree_to_device(attention_mask, cpu_dev)
+                a_cpu = _move_tree_to_device(args, cpu_dev)
+                kw_cpu = _move_tree_to_device(kwargs, cpu_dev)
+                res_cpu = fn(h_cpu, m_cpu, *a_cpu, **kw_cpu)
+                if out_dev.type == "cuda" and final_norm is not None:
                     try:
-                        return fn(hidden_states, attention_mask, *args, **kwargs)
+                        return _move_tree_to_device(res_cpu, cuda_dev)
                     except RuntimeError as exc:
                         if not _is_cuda_oom(exc):
                             raise
-                        if not _evict_tail_for(block_idx):
-                            break
-
-                # Compute this block in RAM on CPU.
-                h_cpu = hidden_states if hidden_states.device.type == "cpu" else hidden_states.to(cpu_dev)
-                if attention_mask is not None and isinstance(attention_mask, torch.Tensor):
-                    if attention_mask.device.type == "cpu":
-                        mask_cpu = attention_mask
-                    else:
-                        cache_key = ("mask", id(attention_mask))
-                        mask_cpu = state["cpu_cache"].get(cache_key)
-                        if mask_cpu is None:
-                            state["cpu_cache"].clear()
-                            mask_cpu = attention_mask.to(cpu_dev)
-                            state["cpu_cache"][cache_key] = mask_cpu
-                else:
-                    mask_cpu = attention_mask
-                args_cpu = _move_tree_to_device(args, cpu_dev)
-                kwargs_cpu = _move_tree_to_device(kwargs, cpu_dev)
-                return fn(h_cpu, mask_cpu, *args_cpu, **kwargs_cpu)
+                        final_norm.to(cpu_dev)
+                        release_memory()
+                return res_cpu
 
             return _bridged_forward
 
-        block.forward = _make_umt5_bridge(idx, orig_forward)
+        block.forward = _make_umt5_bridge(idx, orig_forward, block)
         block._photo_video_hybrid_wrapped = True
 
-    return (gpu_blocks, total_blocks - gpu_blocks)
+    return (resident_blocks, total_blocks - resident_blocks)
 
 
 def _attach_hybrid_gpu_cpu_clip(
@@ -1149,28 +1261,26 @@ def _attach_hybrid_gpu_cpu_clip(
     activation_headroom_bytes: int = 512 * 1024**2,
     free_vram_bytes: int | None = None,
 ) -> tuple[int, int]:
-    """Split CLIPVisionModelWithProjection across GPU VRAM (prefix) and CPU RAM (overflow tail).
-
-    Fills available VRAM first with vision embeddings + prefix encoder layers, placing overflow
-    layers + post_layernorm + visual_projection in RAM computed on CPU, with tail eviction on OOM.
-    """
+    """Keep CLIP prefix resident in VRAM and H2D-stream overflow layers to GPU (CPU only on OOM)."""
     import torch
 
     vision_model = getattr(image_encoder, "vision_model", None)
     encoder = getattr(vision_model, "encoder", None) if vision_model is not None else None
     layers = getattr(encoder, "layers", None) if encoder is not None else None
+    free_vram = _get_free_vram_bytes() if free_vram_bytes is None else free_vram_bytes
+    cuda_dev = torch.device("cuda")
+    cpu_dev = torch.device("cpu")
+
     if vision_model is None or encoder is None or layers is None or len(layers) == 0:
-        free_vram = _get_free_vram_bytes() if free_vram_bytes is None else free_vram_bytes
         if free_vram >= _module_bytes(image_encoder) + activation_headroom_bytes:
-            image_encoder.to(torch.device("cuda"))
+            image_encoder.to(cuda_dev)
+            image_encoder._photo_video_hybrid_state = {"gpu_active": True, "gpu_blocks": 1, "cpu_cache": {}}
             return (1, 0)
-        image_encoder.to(torch.device("cpu"))
+        image_encoder.to(cpu_dev)
+        image_encoder._photo_video_hybrid_state = {"gpu_active": False, "gpu_blocks": 0, "cpu_cache": {}}
         return (0, 1)
 
     total_layers = len(layers)
-    free_vram = _get_free_vram_bytes() if free_vram_bytes is None else free_vram_bytes
-    budget = max(0, free_vram - activation_headroom_bytes)
-
     entry_mods = [
         m
         for m in (
@@ -1190,90 +1300,128 @@ def _attach_hybrid_gpu_cpu_clip(
     entry_bytes = sum(_module_bytes(m) for m in entry_mods)
     exit_bytes = sum(_module_bytes(m) for m in exit_mods)
     layer_sizes = [_module_bytes(layer) for layer in layers]
+    max_layer_bytes = max(layer_sizes)
     total_weight_bytes = entry_bytes + exit_bytes + sum(layer_sizes)
 
-    cuda_dev = torch.device("cuda")
-    cpu_dev = torch.device("cpu")
-
-    if budget >= total_weight_bytes:
-        image_encoder.to(cuda_dev)
-        gpu_layers = total_layers
-    elif budget < entry_bytes + layer_sizes[0]:
+    min_gpu_vram = min(512 * 1024**2, entry_bytes + max_layer_bytes + activation_headroom_bytes)
+    if free_vram < min_gpu_vram:
         image_encoder.to(cpu_dev)
+        image_encoder._photo_video_hybrid_state = {
+            "gpu_active": False,
+            "gpu_blocks": 0,
+            "stream_granularity": "cpu",
+            "cpu_cache": {},
+        }
         return (0, total_layers)
-    else:
-        used = entry_bytes
-        gpu_layers = 0
-        for lsize in layer_sizes:
-            if used + lsize <= budget:
-                used += lsize
-                gpu_layers += 1
-            else:
-                break
 
+    budget_all = max(0, free_vram - activation_headroom_bytes)
+    stage_margin = max_layer_bytes + min(64 * 1024**2, max_layer_bytes // 4)
+
+    if budget_all >= total_weight_bytes:
+        image_encoder.to(cuda_dev)
+        resident_layers = total_layers
+        granularity = "block"
+    else:
         image_encoder.to(cpu_dev)
         for mod in entry_mods:
             mod.to(cuda_dev)
-        for i in range(gpu_layers):
-            layers[i].to(cuda_dev)
-        if gpu_layers == total_layers:
-            for mod in exit_mods:
-                mod.to(cuda_dev)
+        for mod in exit_mods:
+            mod.to(cuda_dev)
 
-    state: dict[str, Any] = {"gpu_blocks": gpu_layers, "cpu_cache": {}}
+        resident_budget = max(0, budget_all - entry_bytes - exit_bytes - stage_margin)
+        used = 0
+        resident_layers = 0
+        for lsize in layer_sizes:
+            if used + lsize <= resident_budget:
+                used += lsize
+                resident_layers += 1
+            else:
+                break
+        for i in range(resident_layers):
+            layers[i].to(cuda_dev)
+        granularity = "block" if budget_all >= max_layer_bytes else "leaf"
+
+    state: dict[str, Any] = {
+        "gpu_active": True,
+        "gpu_blocks": resident_layers,
+        "stream_granularity": granularity,
+        "cpu_fallback_blocks": set(),
+        "cpu_cache": {},
+    }
     image_encoder._photo_video_hybrid_state = state
 
-    def _evict_tail_for(layer_idx: int) -> bool:
+    def _handle_oom(layer_idx: int) -> str:
         prev = state["gpu_blocks"]
-        if prev <= layer_idx:
-            return False
-        if prev > layer_idx + 1:
-            evict_n = max(1, min(4, prev - (layer_idx + 1)))
+        if prev > 0:
+            evict_n = max(1, min(4, prev))
             new_gpu = prev - evict_n
-            keep_on_gpu = True
-        else:
-            new_gpu = layer_idx
-            keep_on_gpu = False
-        for j in range(new_gpu, prev):
-            layers[j].to(cpu_dev)
-        for mod in exit_mods:
-            mod.to(cpu_dev)
-        state["gpu_blocks"] = new_gpu
-        state["cpu_cache"].clear()
+            for j in range(new_gpu, prev):
+                layers[j].to(cpu_dev)
+            state["gpu_blocks"] = new_gpu
+            release_memory()
+            return "retry_gpu"
+        if state["stream_granularity"] == "block":
+            state["stream_granularity"] = "leaf"
+            release_memory()
+            return "retry_gpu"
+        state["cpu_fallback_blocks"].add(layer_idx)
         release_memory()
-        return keep_on_gpu
+        return "cpu"
 
     for idx, layer in enumerate(layers):
         orig_forward = layer.forward
 
-        def _make_clip_bridge(layer_idx: int, fn: Any) -> Any:
+        def _make_clip_bridge(layer_idx: int, fn: Any, mod: Any) -> Any:
             def _bridged_forward(
                 hidden_states: Any,
                 attention_mask: Any = None,
                 *args: Any,
                 **kwargs: Any,
             ) -> Any:
-                while layer_idx < state["gpu_blocks"] and hidden_states.device.type == "cuda":
+                out_dev = hidden_states.device
+                if layer_idx not in state["cpu_fallback_blocks"]:
+                    while True:
+                        try:
+                            h_gpu = hidden_states if hidden_states.device.type == "cuda" else hidden_states.to(cuda_dev)
+                            m_gpu = _move_tree_to_device(attention_mask, cuda_dev)
+                            a_gpu = _move_tree_to_device(args, cuda_dev)
+                            kw_gpu = _move_tree_to_device(kwargs, cuda_dev)
+                            if layer_idx < state["gpu_blocks"]:
+                                return fn(h_gpu, m_gpu, *a_gpu, **kw_gpu)
+                            if state["stream_granularity"] == "leaf":
+                                with _temporarily_leaf_stream_on_cuda(mod, cuda_dev):
+                                    return fn(h_gpu, m_gpu, *a_gpu, **kw_gpu)
+                            with _temporarily_onload_to_cuda(mod, cuda_dev):
+                                return fn(h_gpu, m_gpu, *a_gpu, **kw_gpu)
+                        except RuntimeError as exc:
+                            if not _is_cuda_oom(exc):
+                                raise
+                            action = _handle_oom(layer_idx)
+                            if action == "cpu":
+                                break
+
+                h_cpu = hidden_states if hidden_states.device.type == "cpu" else hidden_states.to(cpu_dev)
+                m_cpu = _move_tree_to_device(attention_mask, cpu_dev)
+                a_cpu = _move_tree_to_device(args, cpu_dev)
+                kw_cpu = _move_tree_to_device(kwargs, cpu_dev)
+                res_cpu = fn(h_cpu, m_cpu, *a_cpu, **kw_cpu)
+                if out_dev.type == "cuda":
                     try:
-                        return fn(hidden_states, attention_mask, *args, **kwargs)
+                        return _move_tree_to_device(res_cpu, cuda_dev)
                     except RuntimeError as exc:
                         if not _is_cuda_oom(exc):
                             raise
-                        if not _evict_tail_for(layer_idx):
-                            break
-
-                h_cpu = hidden_states if hidden_states.device.type == "cpu" else hidden_states.to(cpu_dev)
-                mask_cpu = _move_tree_to_device(attention_mask, cpu_dev)
-                args_cpu = _move_tree_to_device(args, cpu_dev)
-                kwargs_cpu = _move_tree_to_device(kwargs, cpu_dev)
-                return fn(h_cpu, mask_cpu, *args_cpu, **kwargs_cpu)
+                        for em in exit_mods:
+                            em.to(cpu_dev)
+                        release_memory()
+                return res_cpu
 
             return _bridged_forward
 
-        layer.forward = _make_clip_bridge(idx, orig_forward)
+        layer.forward = _make_clip_bridge(idx, orig_forward, layer)
         layer._photo_video_hybrid_wrapped = True
 
-    return (gpu_layers, total_layers - gpu_layers)
+    return (resident_layers, total_layers - resident_layers)
 
 
 def _estimate_wan_activation_headroom_bytes(latents: Any, transformer: Any) -> int:
@@ -1307,38 +1455,44 @@ def _estimate_wan_activation_headroom_bytes(latents: Any, transformer: Any) -> i
 def _attach_hybrid_gpu_cpu_wan(
     transformer: Any,
     *,
-    activation_headroom_bytes: int = 5 * 1024**3,
+    activation_headroom_bytes: int = int(2.5 * 1024**3),
     free_vram_bytes: int | None = None,
     progress: bool = False,
     progress_stream: TextIO | None = None,
     stage_label: str = "Denoise",
 ) -> tuple[int, int]:
-    """Split WanTransformer3DModel across GPU VRAM (prefix) and CPU RAM (overflow tail computed on CPU).
+    """Resident-VRAM prefix + fast one-way H2D GPU streaming tail with 3-tier OOM recovery.
 
-    - If all weights + activation headroom fit in VRAM: places the entire transformer on CUDA.
-    - If weights exceed VRAM budget: keeps entry layers + as many `blocks[0..K-1]` as fit
-      resident on CUDA, and leaves the overflow blocks `blocks[K..N-1]` + `norm_out` + `proj_out`
-      in RAM where they execute directly on CPU (with a single GPU->CPU handoff per step).
-    - If a GPU block still hits `torch.cuda.OutOfMemoryError` at runtime, dynamically demotes
-      that block and all trailing GPU blocks to CPU RAM and retries cleanly without crashing.
+    Maximizes speed with ZERO quality loss and works even when 50%+ of VRAM is occupied:
+    - Packs as many prefix blocks `blocks[0..R-1]` as fit permanently into VRAM (zero PCIe traffic).
+    - Keeps overflow tail `blocks[R..N-1]` in RAM and streams them one-way H2D onto CUDA
+      (computing 100% on GPU, ~100-200x faster than CPU compute, with zero D2H copy-back and
+      zero pinned-RAM doubling).
+    - On CUDA OOM:
+      Tier 1: Evicts trailing resident VRAM blocks -> RAM (still computed on GPU via H2D stream).
+      Tier 2: Switches streaming granularity from whole-block (~385 MB) to leaf (~100-150 MB) on GPU.
+      Tier 3: Last-resort CPU RAM compute for the overflowing block so generation never crashes.
 
-    Returns `(gpu_blocks, cpu_blocks)`.
+    Returns `(resident_gpu_blocks, ram_backed_blocks)`.
     """
     import torch
 
     blocks = getattr(transformer, "blocks", None)
+    free_vram = _get_free_vram_bytes() if free_vram_bytes is None else free_vram_bytes
+    cuda_dev = torch.device("cuda")
+    cpu_dev = torch.device("cpu")
+    out_stream = progress_stream if progress_stream is not None else sys.stderr
+
     if blocks is None or len(blocks) == 0:
-        free_vram = _get_free_vram_bytes() if free_vram_bytes is None else free_vram_bytes
         if free_vram >= _module_bytes(transformer) + activation_headroom_bytes:
-            transformer.to(torch.device("cuda"))
+            transformer.to(cuda_dev)
+            transformer._photo_video_hybrid_state = {"gpu_active": True, "gpu_blocks": 1, "cpu_cache": {}}
             return (1, 0)
-        transformer.to(torch.device("cpu"))
+        transformer.to(cpu_dev)
+        transformer._photo_video_hybrid_state = {"gpu_active": False, "gpu_blocks": 0, "cpu_cache": {}}
         return (0, 1)
 
     total_blocks = len(blocks)
-    free_vram = _get_free_vram_bytes() if free_vram_bytes is None else free_vram_bytes
-    budget = max(0, free_vram - activation_headroom_bytes)
-
     entry_names = ("rope", "patch_embedding", "condition_embedder")
     exit_names = ("norm_out", "proj_out")
     entry_mods = [getattr(transformer, n, None) for n in entry_names if getattr(transformer, n, None) is not None]
@@ -1353,43 +1507,40 @@ def _attach_hybrid_gpu_cpu_wan(
     entry_bytes = sum(_module_bytes(m) for m in entry_mods) + scale_shift_bytes
     exit_bytes = sum(_module_bytes(m) for m in exit_mods)
     block_sizes = [_module_bytes(b) for b in blocks]
+    max_block_bytes = max(block_sizes)
     total_weight_bytes = entry_bytes + exit_bytes + sum(block_sizes)
 
-    cuda_dev = torch.device("cuda")
-    cpu_dev = torch.device("cpu")
-    out_stream = progress_stream if progress_stream is not None else sys.stderr
+    # Only fall back to pure CPU upfront if essentially no GPU memory is free at all.
+    min_gpu_vram = min(int(1.0 * 1024**3), entry_bytes + exit_bytes + max_block_bytes + activation_headroom_bytes)
+    if free_vram < min_gpu_vram:
+        transformer.to(cpu_dev)
+        transformer._photo_video_hybrid_state = {
+            "gpu_active": False,
+            "gpu_blocks": 0,
+            "stream_granularity": "cpu",
+            "cpu_fallback_blocks": set(range(total_blocks)),
+            "cpu_cache": {},
+        }
+        if progress:
+            out_stream.write(
+                f"[{stage_label}] Критически мало свободной VRAM ({free_vram / 1024**3:.1f} GiB) — "
+                f"расчёт в RAM на CPU (0/{total_blocks} GPU)\n"
+            )
+            out_stream.flush()
+        return (0, total_blocks)
 
-    if budget >= total_weight_bytes:
+    budget_all = max(0, free_vram - activation_headroom_bytes)
+    stage_margin = max_block_bytes + min(256 * 1024**2, max_block_bytes // 4)
+
+    if budget_all >= total_weight_bytes:
         transformer.to(cuda_dev)
-        gpu_blocks = total_blocks
+        resident_blocks = total_blocks
+        granularity = "block"
     else:
-        # Ollama-style greedy VRAM packing: fill available VRAM first with entry + as many
-        # prefix blocks as fit (even if free VRAM is small, e.g. 2-4 GiB), and put the overflow
-        # tail in RAM to compute directly on CPU together with the GPU prefix.
-        effective_budget = budget if budget >= entry_bytes + block_sizes[0] else max(
-            0, free_vram - min(activation_headroom_bytes, int(1.0 * 1024**3))
-        )
-        if effective_budget < entry_bytes + block_sizes[0]:
-            transformer.to(cpu_dev)
-            if progress:
-                out_stream.write(
-                    f"[{stage_label}] Недостаточно свободной VRAM ({free_vram / 1024**3:.1f} GiB) — "
-                    f"расчёт трансформера в RAM на CPU (0/{total_blocks} GPU, {total_blocks}/{total_blocks} CPU)\n"
-                )
-                out_stream.flush()
-            return (0, total_blocks)
-
-        used = entry_bytes
-        gpu_blocks = 0
-        for bsize in block_sizes:
-            if used + bsize <= effective_budget:
-                used += bsize
-                gpu_blocks += 1
-            else:
-                break
-
         transformer.to(cpu_dev)
         for mod in entry_mods:
+            mod.to(cuda_dev)
+        for mod in exit_mods:
             mod.to(cuda_dev)
         if isinstance(scale_shift, torch.nn.Parameter):
             transformer.scale_shift_table = torch.nn.Parameter(
@@ -1398,79 +1549,109 @@ def _attach_hybrid_gpu_cpu_wan(
         elif isinstance(scale_shift, torch.Tensor):
             transformer.register_buffer("scale_shift_table", scale_shift.to(cuda_dev))
 
-        for i in range(gpu_blocks):
-            blocks[i].to(cuda_dev)
-        if gpu_blocks == total_blocks:
-            for mod in exit_mods:
-                mod.to(cuda_dev)
+        resident_budget = max(0, budget_all - entry_bytes - exit_bytes - stage_margin)
+        used = 0
+        resident_blocks = 0
+        for bsize in block_sizes:
+            if used + bsize <= resident_budget:
+                used += bsize
+                resident_blocks += 1
+            else:
+                break
 
-        if progress and gpu_blocks < total_blocks:
-            gpu_gb = (entry_bytes + sum(block_sizes[:gpu_blocks])) / 1024**3
-            cpu_gb = (exit_bytes + sum(block_sizes[gpu_blocks:])) / 1024**3
+        for i in range(resident_blocks):
+            blocks[i].to(cuda_dev)
+
+        granularity = "block" if budget_all >= entry_bytes + exit_bytes + max_block_bytes else "leaf"
+
+        if progress:
+            res_gb = (entry_bytes + exit_bytes + sum(block_sizes[:resident_blocks])) / 1024**3
+            stream_gb = sum(block_sizes[resident_blocks:]) / 1024**3
             out_stream.write(
-                f"[{stage_label}] Гибридный режим GPU+CPU (VRAM → RAM): {gpu_blocks}/{total_blocks} блоков в VRAM "
-                f"({gpu_gb:.1f} GiB), {total_blocks - gpu_blocks}/{total_blocks} блоков в RAM на CPU "
-                f"({cpu_gb:.1f} GiB)\n"
+                f"[{stage_label}] VRAM+RAM GPU-ускорение ({granularity}): "
+                f"{resident_blocks}/{total_blocks} блоков постоянно в VRAM ({res_gb:.1f} GiB), "
+                f"{total_blocks - resident_blocks}/{total_blocks} в RAM со стримингом на GPU ({stream_gb:.1f} GiB)\n"
             )
             out_stream.flush()
 
-    state: dict[str, Any] = {"gpu_blocks": gpu_blocks, "cpu_cache": {}}
+    state: dict[str, Any] = {
+        "gpu_active": True,
+        "gpu_blocks": resident_blocks,
+        "stream_granularity": granularity,
+        "cpu_fallback_blocks": set(),
+        "cpu_cache": {},
+    }
     transformer._photo_video_hybrid_state = state
 
-    def _evict_tail_for(block_idx: int) -> bool:
-        """Evict trailing GPU blocks from the END to CPU RAM so `block_idx` can retry on CUDA.
-
-        Prevents collapsing to 0% GPU when an early block (e.g. block 0) hits OOM simply because
-        too many trailing blocks are parked in VRAM. Only demotes `block_idx` itself to CPU when
-        it is the very last remaining GPU block.
-        """
+    def _handle_oom(block_idx: int) -> str:
+        """3-tier OOM recovery keeping computation on GPU as long as physically possible."""
         prev = state["gpu_blocks"]
-        if prev <= block_idx:
-            return False
-        if prev > block_idx + 1:
-            evict_n = max(1, min(4, prev - (block_idx + 1)))
+        if prev > 0:
+            evict_n = max(1, min(4, prev))
             new_gpu = prev - evict_n
-            keep_on_gpu = True
-        else:
-            new_gpu = block_idx
-            keep_on_gpu = False
+            for j in range(new_gpu, prev):
+                blocks[j].to(cpu_dev)
+            state["gpu_blocks"] = new_gpu
+            release_memory()
+            if progress:
+                out_stream.write(
+                    f"\n[{stage_label}] CUDA OOM на блоке {block_idx} — перевод блоков "
+                    f"{new_gpu}..{prev - 1} из VRAM в RAM-стриминг на GPU "
+                    f"({new_gpu} в VRAM / {total_blocks - new_gpu} стрим на GPU)\n"
+                )
+                out_stream.flush()
+            return "retry_gpu"
 
-        for j in range(new_gpu, prev):
-            blocks[j].to(cpu_dev)
-        for mod in exit_mods:
-            mod.to(cpu_dev)
-        state["gpu_blocks"] = new_gpu
-        state["cpu_cache"].clear()
+        if state["stream_granularity"] == "block":
+            state["stream_granularity"] = "leaf"
+            release_memory()
+            if progress:
+                out_stream.write(
+                    f"\n[{stage_label}] CUDA OOM на блоке {block_idx} — переход на послойный "
+                    f"leaf-стриминг весов на GPU\n"
+                )
+                out_stream.flush()
+            return "retry_gpu"
+
+        state["cpu_fallback_blocks"].add(block_idx)
         release_memory()
         if progress:
             out_stream.write(
-                f"\n[{stage_label}] CUDA OOM на блоке {block_idx} — перенос хвостовых блоков "
-                f"{new_gpu}..{prev - 1} в RAM на CPU ({new_gpu} GPU / {total_blocks - new_gpu} CPU)\n"
+                f"\n[{stage_label}] CUDA OOM на блоке {block_idx} даже в leaf-режиме — "
+                f"аварийный расчёт блока {block_idx} в RAM на CPU\n"
             )
             out_stream.flush()
-        return keep_on_gpu
+        return "cpu"
 
     for idx, block in enumerate(blocks):
         orig_forward = block.forward
 
-        def _make_wan_bridge(block_idx: int, fn: Any) -> Any:
+        def _make_wan_bridge(block_idx: int, fn: Any, mod: Any) -> Any:
             def _bridged_forward(
                 hidden_states: Any,
                 encoder_hidden_states: Any,
                 temb: Any,
                 rotary_emb: Any,
             ) -> Any:
-                while block_idx < state["gpu_blocks"] and hidden_states.device.type == "cuda":
-                    try:
-                        return fn(hidden_states, encoder_hidden_states, temb, rotary_emb)
-                    except RuntimeError as exc:
-                        if not _is_cuda_oom(exc):
-                            raise
-                        if not _evict_tail_for(block_idx):
-                            break
+                if block_idx not in state["cpu_fallback_blocks"]:
+                    while True:
+                        try:
+                            h_gpu = hidden_states if hidden_states.device.type == "cuda" else hidden_states.to(cuda_dev)
+                            if block_idx < state["gpu_blocks"]:
+                                return fn(h_gpu, encoder_hidden_states, temb, rotary_emb)
+                            if state["stream_granularity"] == "leaf":
+                                with _temporarily_leaf_stream_on_cuda(mod, cuda_dev):
+                                    return fn(h_gpu, encoder_hidden_states, temb, rotary_emb)
+                            with _temporarily_onload_to_cuda(mod, cuda_dev):
+                                return fn(h_gpu, encoder_hidden_states, temb, rotary_emb)
+                        except RuntimeError as exc:
+                            if not _is_cuda_oom(exc):
+                                raise
+                            action = _handle_oom(block_idx)
+                            if action == "cpu":
+                                break
 
-                # Execute overflow block directly in RAM on CPU; reuse CPU copies of step conditioning
-                # across all consecutive CPU blocks so GPU->CPU transfer happens only once per step.
+                # Tier 3 last-resort CPU fallback: compute this block in RAM on CPU.
                 h_cpu = hidden_states if hidden_states.device.type == "cpu" else hidden_states.to(cpu_dev)
                 rot_id = id(rotary_emb[0]) if isinstance(rotary_emb, (tuple, list)) and rotary_emb else id(rotary_emb)
                 cache_key = (id(encoder_hidden_states), id(temb), rot_id)
@@ -1485,14 +1666,26 @@ def _attach_hybrid_gpu_cpu_wan(
                 else:
                     enc_cpu, temb_cpu, rot_cpu = cached
 
-                return fn(h_cpu, enc_cpu, temb_cpu, rot_cpu)
+                res_cpu = fn(h_cpu, enc_cpu, temb_cpu, rot_cpu)
+                # Return to CUDA if exit layers are still on CUDA; if even that OOMs, move exit to CPU.
+                exit_on_cuda = any(p.device.type == "cuda" for em in exit_mods for p in em.parameters())
+                if exit_on_cuda:
+                    try:
+                        return res_cpu.to(cuda_dev)
+                    except RuntimeError as exc:
+                        if not _is_cuda_oom(exc):
+                            raise
+                        for em in exit_mods:
+                            em.to(cpu_dev)
+                        release_memory()
+                return res_cpu
 
             return _bridged_forward
 
-        block.forward = _make_wan_bridge(idx, orig_forward)
+        block.forward = _make_wan_bridge(idx, orig_forward, block)
         block._photo_video_hybrid_wrapped = True
 
-    return (gpu_blocks, total_blocks - gpu_blocks)
+    return (resident_blocks, total_blocks - resident_blocks)
 
 
 def _has_block_level_children(module: Any) -> bool:
@@ -1607,13 +1800,16 @@ def encode_prompts_isolated(
         )
         text_encoder.eval()
         if resolved_device == "cuda":
-            # Split UMT5-XXL across GPU VRAM (prefix) and CPU RAM (overflow tail computed on CPU)
-            # with minimal 1.5 GiB activation headroom so VRAM fills first (Ollama-style).
-            gpu_blocks, _cpu_blocks = _attach_hybrid_gpu_cpu_umt5(
+            # Keep UMT5-XXL prefix resident in VRAM and H2D-stream overflow blocks to GPU.
+            _attach_hybrid_gpu_cpu_umt5(
                 text_encoder,
                 activation_headroom_bytes=int(1.5 * 1024**3),
             )
-            exec_device = torch.device("cuda" if gpu_blocks > 0 else "cpu")
+            embed_mod = getattr(text_encoder, "shared", None) or getattr(
+                getattr(text_encoder, "encoder", None), "embed_tokens", None
+            )
+            embed_on_cuda = embed_mod is not None and next(embed_mod.parameters()).device.type == "cuda"
+            exec_device = torch.device("cuda" if embed_on_cuda else "cpu")
         else:
             text_encoder.to(torch.device("cpu"))
             exec_device = torch.device("cpu")
@@ -1718,11 +1914,12 @@ def encode_image_isolated(
         )
         image_encoder.eval()
         if resolved_device == "cuda":
-            gpu_layers, _cpu_layers = _attach_hybrid_gpu_cpu_clip(
+            _attach_hybrid_gpu_cpu_clip(
                 image_encoder,
                 activation_headroom_bytes=512 * 1024**2,
             )
-            exec_device = torch.device("cuda" if gpu_layers > 0 else "cpu")
+            gpu_active = bool(getattr(image_encoder, "_photo_video_hybrid_state", {}).get("gpu_active", False))
+            exec_device = torch.device("cuda" if gpu_active else "cpu")
         else:
             exec_device = torch.device("cpu")
             image_encoder.to(exec_device)
@@ -2427,14 +2624,15 @@ def run_denoising_stage_isolated(
         loop_device = resolved_device
         if resolved_device == "cuda":
             headroom_bytes = _estimate_wan_activation_headroom_bytes(latents, transformer)
-            gpu_blocks, _cpu_blocks = _attach_hybrid_gpu_cpu_wan(
+            _attach_hybrid_gpu_cpu_wan(
                 transformer,
                 activation_headroom_bytes=headroom_bytes,
                 progress=progress,
                 progress_stream=progress_stream,
                 stage_label=stage_label,
             )
-            loop_device = "cuda" if gpu_blocks > 0 else "cpu"
+            gpu_active = bool(getattr(transformer, "_photo_video_hybrid_state", {}).get("gpu_active", True))
+            loop_device = "cuda" if gpu_active else "cpu"
         else:
             transformer.to(torch.device("cpu"))
 

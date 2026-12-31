@@ -1130,7 +1130,9 @@ class TestModelRegistryAndValidation(unittest.TestCase):
                 return_dict=False,
             )[0].to("cpu")
 
-        # 1) Static VRAM-budget split: give exact budget for entry + 2 blocks (so blocks 0..1 on CUDA, 2..3 on CPU)
+        # 1) Resident-VRAM prefix + H2D-streamed GPU tail:
+        # Give exact budget for entry + exit + stage_margin (1 block + margin) + 2 resident blocks
+        # -> blocks 0..1 stay permanently in VRAM, blocks 2..3 stay in RAM and stream one-way H2D to GPU!
         tr.to("cpu")
         entry_bytes = (
             model_mod._module_bytes(tr.rope)
@@ -1138,77 +1140,112 @@ class TestModelRegistryAndValidation(unittest.TestCase):
             + model_mod._module_bytes(tr.condition_embedder)
             + int(tr.scale_shift_table.numel() * tr.scale_shift_table.element_size())
         )
-        two_blocks_bytes = model_mod._module_bytes(tr.blocks[0]) + model_mod._module_bytes(tr.blocks[1])
+        exit_bytes = model_mod._module_bytes(tr.norm_out) + model_mod._module_bytes(tr.proj_out)
+        b0_bytes = model_mod._module_bytes(tr.blocks[0])
+        b1_bytes = model_mod._module_bytes(tr.blocks[1])
+        max_b = max(model_mod._module_bytes(b) for b in tr.blocks)
+        stage_margin = max_b + min(256 * 1024**2, max_b // 4)
         headroom = 1024
-        budget_for_two = headroom + entry_bytes + two_blocks_bytes + 16
+        budget_for_two = headroom + entry_bytes + exit_bytes + stage_margin + b0_bytes + b1_bytes + 16
 
-        gpu_n, cpu_n = model_mod._attach_hybrid_gpu_cpu_wan(
+        res_n, stream_n = model_mod._attach_hybrid_gpu_cpu_wan(
             tr,
             activation_headroom_bytes=headroom,
             free_vram_bytes=budget_for_two,
             progress=False,
         )
-        self.assertEqual((gpu_n, cpu_n), (2, 2))
+        self.assertEqual((res_n, stream_n), (2, 2))
         self.assertEqual(next(tr.blocks[0].parameters()).device.type, "cuda")
         self.assertEqual(next(tr.blocks[1].parameters()).device.type, "cuda")
         self.assertEqual(next(tr.blocks[2].parameters()).device.type, "cpu")
         self.assertEqual(next(tr.blocks[3].parameters()).device.type, "cpu")
-        self.assertEqual(next(tr.proj_out.parameters()).device.type, "cpu")
+        self.assertEqual(next(tr.proj_out.parameters()).device.type, "cuda")
 
         with torch.inference_mode():
-            hybrid_out = tr(
+            streamed_out = tr(
                 hidden_states=x_cuda,
                 timestep=ts_cuda,
                 encoder_hidden_states=enc_cuda,
                 return_dict=False,
             )[0]
 
-        self.assertEqual(hybrid_out.device.type, "cpu")
-        self.assertTrue(torch.isfinite(hybrid_out).all().item())
-        self.assertLess((hybrid_out.float() - ref_out.float()).abs().max().item(), 5e-2)
+        # Output stays on CUDA (100% GPU compute!) while streamed tail weights remain restored in RAM (CPU)!
+        self.assertEqual(streamed_out.device.type, "cuda")
+        self.assertEqual(next(tr.blocks[2].parameters()).device.type, "cpu")
+        self.assertEqual(next(tr.blocks[3].parameters()).device.type, "cpu")
+        self.assertTrue(torch.isfinite(streamed_out).all().item())
+        self.assertLess((streamed_out.to("cpu").float() - ref_out.float()).abs().max().item(), 1e-3)
 
-        # 2) Ollama-style tail eviction on block 0 OOM:
-        # Start with 4/4 blocks on GPU; simulate OOM on block 0 while >2 blocks sit in VRAM.
-        # Tail blocks (blocks 3, 2) must be evicted to CPU RAM FIRST so block 0 retries and
-        # succeeds ON CUDA, leaving 2 GPU + 2 CPU (never collapsing to 0 GPU / 4 CPU!).
+        # 2) 3-tier automatic CUDA OOM recovery:
+        # Start with 4/4 resident on GPU; block 0 raises OOM until Tier 2 (leaf GPU streaming) is reached,
+        # verifying: Tier 1 evicts resident blocks -> RAM-streamed GPU, Tier 2 switches to leaf GPU streaming,
+        # and block 0 STILL finishes on CUDA (100% GPU) without crashing or losing quality!
         model_mod.strip_model_hooks(tr)
         tr.to("cpu")
         real_b0_fwd = tr.blocks[0].forward
-        oom_attempts = {"count": 0}
+        oom_trace: list[tuple[int, str]] = []
 
-        def _flaky_b0_fwd(h: torch.Tensor, *args: object, **kwargs: object) -> torch.Tensor:
-            if h.device.type == "cuda" and tr._photo_video_hybrid_state["gpu_blocks"] > 2:
-                oom_attempts["count"] += 1
-                raise torch.cuda.OutOfMemoryError("simulated CUDA OOM because tail blocks occupy VRAM")
+        def _flaky_b0_until_leaf(h: torch.Tensor, *args: object, **kwargs: object) -> torch.Tensor:
+            st = tr._photo_video_hybrid_state
+            if h.device.type == "cuda" and (st["gpu_blocks"] > 0 or st["stream_granularity"] != "leaf"):
+                oom_trace.append((st["gpu_blocks"], st["stream_granularity"]))
+                raise torch.cuda.OutOfMemoryError("simulated CUDA OOM forcing tier escalation")
             return real_b0_fwd(h, *args, **kwargs)
 
-        tr.blocks[0].forward = _flaky_b0_fwd  # type: ignore[method-assign]
-        gpu_all, cpu_none = model_mod._attach_hybrid_gpu_cpu_wan(
+        tr.blocks[0].forward = _flaky_b0_until_leaf  # type: ignore[method-assign]
+        gpu_all, ram_none = model_mod._attach_hybrid_gpu_cpu_wan(
             tr,
             activation_headroom_bytes=headroom,
-            free_vram_bytes=10 * 1024**3,  # All 4 blocks initially fit on GPU
+            free_vram_bytes=10 * 1024**3,
             progress=False,
         )
-        self.assertEqual((gpu_all, cpu_none), (4, 0))
+        self.assertEqual((gpu_all, ram_none), (4, 0))
         with torch.inference_mode():
-            recovered_out = tr(
+            leaf_out = tr(
                 hidden_states=x_cuda,
                 timestep=ts_cuda,
                 encoder_hidden_states=enc_cuda,
                 return_dict=False,
             )[0]
 
-        self.assertGreaterEqual(oom_attempts["count"], 1)
-        # Tail eviction stopped at 1 GPU block (evicted 3 tail blocks: 4 -> 1) so block 0 STILL ran on CUDA!
-        self.assertGreaterEqual(tr._photo_video_hybrid_state["gpu_blocks"], 1)
-        self.assertLess(tr._photo_video_hybrid_state["gpu_blocks"], 4)
-        self.assertEqual(next(tr.blocks[0].parameters()).device.type, "cuda")
-        self.assertEqual(next(tr.blocks[3].parameters()).device.type, "cpu")
-        self.assertTrue(torch.isfinite(recovered_out).all().item())
-        self.assertLess((recovered_out.float() - ref_out.float()).abs().max().item(), 5e-2)
+        self.assertEqual(oom_trace, [(4, "block"), (0, "block")])
+        self.assertEqual(tr._photo_video_hybrid_state["gpu_blocks"], 0)
+        self.assertEqual(tr._photo_video_hybrid_state["stream_granularity"], "leaf")
+        self.assertEqual(leaf_out.device.type, "cuda")
+        self.assertEqual(next(tr.blocks[0].parameters()).device.type, "cpu")
+        self.assertLess((leaf_out.to("cpu").float() - ref_out.float()).abs().max().item(), 1e-3)
+
+        # 3) Tier 3 last-resort CPU fallback: if block 0 STILL OOMs on CUDA even in leaf mode,
+        # it computes cleanly in RAM on CPU and returns back to CUDA for the remaining blocks!
+        model_mod.strip_model_hooks(tr)
+        tr.to("cpu")
+        real_b0_clean = tr.blocks[0].forward
+
+        def _always_oom_on_cuda_b0(h: torch.Tensor, *args: object, **kwargs: object) -> torch.Tensor:
+            if h.device.type == "cuda":
+                raise torch.cuda.OutOfMemoryError("simulated unrecoverable CUDA OOM on block 0")
+            return real_b0_clean(h, *args, **kwargs)
+
+        tr.blocks[0].forward = _always_oom_on_cuda_b0  # type: ignore[method-assign]
+        model_mod._attach_hybrid_gpu_cpu_wan(
+            tr,
+            activation_headroom_bytes=headroom,
+            free_vram_bytes=budget_for_two,
+            progress=False,
+        )
+        with torch.inference_mode():
+            tier3_out = tr(
+                hidden_states=x_cuda,
+                timestep=ts_cuda,
+                encoder_hidden_states=enc_cuda,
+                return_dict=False,
+            )[0]
+        self.assertIn(0, tr._photo_video_hybrid_state["cpu_fallback_blocks"])
+        self.assertTrue(torch.isfinite(tier3_out).all().item())
+        self.assertLess((tier3_out.to("cpu").float() - ref_out.float()).abs().max().item(), 5e-2)
 
         model_mod.strip_model_hooks(tr)
-        del tr, x_cuda, ts_cuda, enc_cuda, ref_out, hybrid_out, recovered_out
+        del tr, x_cuda, ts_cuda, enc_cuda, ref_out, streamed_out, leaf_out, tier3_out
         model_mod.release_memory()
         after_vram = torch.cuda.memory_allocated()
         self.assertLessEqual(after_vram - baseline_vram, 16 * 1024 * 1024)
@@ -1243,24 +1280,30 @@ class TestModelRegistryAndValidation(unittest.TestCase):
         entry_bytes = model_mod._module_bytes(clip.vision_model.embeddings) + model_mod._module_bytes(
             clip.vision_model.pre_layrnorm
         )
+        exit_bytes = model_mod._module_bytes(clip.vision_model.post_layernorm) + model_mod._module_bytes(
+            clip.visual_projection
+        )
         two_layers = model_mod._module_bytes(clip.vision_model.encoder.layers[0]) + model_mod._module_bytes(
             clip.vision_model.encoder.layers[1]
         )
-        gpu_n, cpu_n = model_mod._attach_hybrid_gpu_cpu_clip(
+        max_l = max(model_mod._module_bytes(l) for l in clip.vision_model.encoder.layers)
+        stage_margin = max_l + min(64 * 1024**2, max_l // 4)
+        res_n, stream_n = model_mod._attach_hybrid_gpu_cpu_clip(
             clip,
             activation_headroom_bytes=1024,
-            free_vram_bytes=1024 + entry_bytes + two_layers + 16,
+            free_vram_bytes=1024 + entry_bytes + exit_bytes + stage_margin + two_layers + 16,
         )
-        self.assertEqual((gpu_n, cpu_n), (2, 2))
+        self.assertEqual((res_n, stream_n), (2, 2))
         self.assertEqual(next(clip.vision_model.encoder.layers[0].parameters()).device.type, "cuda")
         self.assertEqual(next(clip.vision_model.encoder.layers[2].parameters()).device.type, "cpu")
-        self.assertEqual(next(clip.visual_projection.parameters()).device.type, "cpu")
+        self.assertEqual(next(clip.visual_projection.parameters()).device.type, "cuda")
 
         with torch.inference_mode():
             got = clip(pixel_values=pixels, output_hidden_states=True).hidden_states[-2]
 
-        self.assertEqual(got.device.type, "cpu")
-        self.assertLess((got.float() - ref.float()).abs().max().item(), 1e-4)
+        self.assertEqual(got.device.type, "cuda")
+        self.assertEqual(next(clip.vision_model.encoder.layers[2].parameters()).device.type, "cpu")
+        self.assertLess((got.to("cpu").float() - ref.float()).abs().max().item(), 1e-4)
         model_mod.strip_model_hooks(clip)
         del clip, pixels, ref, got
         model_mod.release_memory()
@@ -1293,22 +1336,26 @@ class TestModelRegistryAndValidation(unittest.TestCase):
 
         enc.to("cpu")
         embed_bytes = model_mod._module_bytes(enc.shared)
+        exit_bytes = model_mod._module_bytes(enc.encoder.final_layer_norm)
         two_blocks = model_mod._module_bytes(enc.encoder.block[0]) + model_mod._module_bytes(enc.encoder.block[1])
-        gpu_n, cpu_n = model_mod._attach_hybrid_gpu_cpu_umt5(
+        max_ub = max(model_mod._module_bytes(b) for b in enc.encoder.block)
+        stage_margin = max_ub + min(128 * 1024**2, max_ub // 4)
+        res_n, stream_n = model_mod._attach_hybrid_gpu_cpu_umt5(
             enc,
             activation_headroom_bytes=1024,
-            free_vram_bytes=1024 + embed_bytes + two_blocks + 16,
+            free_vram_bytes=1024 + embed_bytes + exit_bytes + stage_margin + two_blocks + 16,
         )
-        self.assertEqual((gpu_n, cpu_n), (2, 2))
+        self.assertEqual((res_n, stream_n), (2, 2))
         self.assertEqual(next(enc.encoder.block[0].parameters()).device.type, "cuda")
         self.assertEqual(next(enc.encoder.block[2].parameters()).device.type, "cpu")
-        self.assertEqual(next(enc.encoder.final_layer_norm.parameters()).device.type, "cpu")
+        self.assertEqual(next(enc.encoder.final_layer_norm.parameters()).device.type, "cuda")
 
         with torch.inference_mode():
             got = enc(ids, mask).last_hidden_state
 
-        self.assertEqual(got.device.type, "cpu")
-        self.assertLess((got.float() - ref.float()).abs().max().item(), 5e-2)
+        self.assertEqual(got.device.type, "cuda")
+        self.assertEqual(next(enc.encoder.block[2].parameters()).device.type, "cpu")
+        self.assertLess((got.to("cpu").float() - ref.float()).abs().max().item(), 1e-3)
         model_mod.strip_model_hooks(enc)
         del enc, ids, mask, ref, got
         model_mod.release_memory()

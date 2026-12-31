@@ -30,6 +30,11 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
 
 MAX_MODEL_BYTES = 30 * 1_000_000_000  # Strict 30 GB budget per individual model / stage
 DEFAULT_MODEL_NAME = "wan22-i2v-a14b"
+DEFAULT_FFN_CHUNK_SIZE = 16_384
+_LEAF_OFFLOAD_FREE_VRAM_THRESHOLD_BYTES = 14 * 1024**3
+_LONG_CLIP_DURATION_THRESHOLD_SEC = 3.0
+
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 _HF_BASE = "https://huggingface.co"
 _WAN22_I2V_REPO = "Wan-AI/Wan2.2-I2V-A14B-Diffusers"
@@ -801,7 +806,8 @@ def ensure_model(
 
 
 def _preload_cuda_driver() -> None:
-    """Ensure NixOS / non-FHS systems find libcuda.so.1 before PyTorch initializes CUDA."""
+    """Configure CUDA allocator fragmentation prevention and NixOS libcuda preload before importing torch."""
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     if os.name != "posix":
         return
     for candidate in (
@@ -814,6 +820,10 @@ def _preload_cuda_driver() -> None:
                 return
             except OSError:
                 continue
+
+
+# Preload libcuda.so.1 at import time (before any submodule such as upscaler.py imports torch).
+_preload_cuda_driver()
 
 
 def resolve_device(device: str = "auto") -> str:
@@ -892,6 +902,9 @@ def strip_model_hooks(module: Any) -> None:
                 delattr(sub, "_diffusers_hook")
             except Exception:
                 pass
+        if getattr(sub, "_photo_video_chunked_ffn", False):
+            sub.__dict__.pop("forward", None)
+            sub.__dict__.pop("_photo_video_chunked_ffn", None)
         hf_hook = getattr(sub, "_hf_hook", None)
         if hf_hook is not None:
             try:
@@ -959,7 +972,7 @@ def _attach_cuda_execution(
     estimated_weight_bytes: int,
     activation_headroom_bytes: int = 4 * 1024**3,
     offload_type: str = "block_level",
-    use_stream: bool = True,
+    use_stream: bool = False,
     offload_submodule: Any | None = None,
 ) -> bool:
     """Place `module` on CUDA directly if VRAM has enough headroom, else enable low-RAM offloading.
@@ -1483,6 +1496,91 @@ def _run_denoising_loop(
     return latents_cpu
 
 
+def _select_transformer_offload_type(
+    latents: Any,
+    spec: ModelSpec,
+    *,
+    free_vram_bytes: int | None = None,
+) -> str:
+    """Choose `leaf_level` vs `block_level` offloading based on available VRAM and clip length.
+
+    Uses `leaf_level` (with `use_stream=False`) when free VRAM is below 14 GiB or when the
+    generated clip exceeds 3 seconds (>49 frames at 16 fps), keeping peak VRAM minimal on 16 GB GPUs.
+    """
+    free_vram = _get_free_vram_bytes() if free_vram_bytes is None else free_vram_bytes
+    if free_vram < _LEAF_OFFLOAD_FREE_VRAM_THRESHOLD_BYTES:
+        return "leaf_level"
+
+    shape = getattr(latents, "shape", None)
+    if shape is not None and len(shape) >= 3:
+        num_latent_frames = int(shape[2])
+        video_frames = max(1, (num_latent_frames - 1) * 4 + 1)
+        duration_sec = (video_frames - 1) / max(1, spec.native_fps)
+        if duration_sec > _LONG_CLIP_DURATION_THRESHOLD_SEC:
+            return "leaf_level"
+
+    return "block_level"
+
+
+def _enable_chunked_ffn(
+    transformer: Any,
+    *,
+    chunk_size: int = DEFAULT_FFN_CHUNK_SIZE,
+) -> int:
+    """Wrap each block's token-independent `ffn.forward` to chunk long sequences along dim=1.
+
+    At 720p (1280x720) with 81-129 frames, `seq_len` reaches 75k-119k tokens and a single
+    13824-wide FFN hidden tensor would otherwise require 2.0-3.2 GiB contiguously. Chunking
+    into slices of `chunk_size` tokens writes into a single preallocated output buffer and is
+    mathematically identical while capping peak FFN activations to ~0.4-0.6 GiB.
+    """
+    if chunk_size <= 0:
+        return 0
+    blocks = getattr(transformer, "blocks", None)
+    if blocks is None:
+        return 0
+
+    import torch
+
+    wrapped = 0
+    for block in blocks:
+        ffn = getattr(block, "ffn", None)
+        if ffn is None or getattr(ffn, "_photo_video_chunked_ffn", False):
+            continue
+        orig_forward = ffn.forward
+
+        def _make_chunked(fn: Any, limit: int) -> Any:
+            def _chunked_forward(hidden_states: Any, *args: Any, **kwargs: Any) -> Any:
+                if (
+                    isinstance(hidden_states, torch.Tensor)
+                    and hidden_states.ndim == 3
+                    and hidden_states.shape[1] > limit
+                    and not args
+                    and not kwargs
+                ):
+                    batch_size, seq_len, _ = hidden_states.shape
+                    first = fn(hidden_states[:, :limit, :])
+                    out = torch.empty(
+                        (batch_size, seq_len, first.shape[-1]),
+                        dtype=first.dtype,
+                        device=first.device,
+                    )
+                    out[:, :limit, :] = first
+                    del first
+                    for start in range(limit, seq_len, limit):
+                        end = min(start + limit, seq_len)
+                        out[:, start:end, :] = fn(hidden_states[:, start:end, :])
+                    return out
+                return fn(hidden_states, *args, **kwargs)
+
+            return _chunked_forward
+
+        ffn.forward = _make_chunked(orig_forward, chunk_size)
+        ffn._photo_video_chunked_ffn = True
+        wrapped += 1
+    return wrapped
+
+
 def run_denoising_stage_isolated(
     bundle_dir: Path | str,
     spec: ModelSpec,
@@ -1537,17 +1635,23 @@ def run_denoising_stage_isolated(
             local_files_only=True,
         )
         transformer.eval()
+        _enable_chunked_ffn(transformer, chunk_size=DEFAULT_FFN_CHUNK_SIZE)
         # Trim any temporary state_dict conversion buffers immediately after loading.
         gc.collect()
         _malloc_trim()
 
         if resolved_device == "cuda":
             est_bytes = gguf_path.stat().st_size
+            offload_type = _select_transformer_offload_type(latents, spec)
             # Reserve generous VRAM headroom for 720p video attention activations.
+            # Always keep use_stream=False to avoid holding two transformer blocks in VRAM
+            # simultaneously and fragmenting the CUDA caching allocator via record_stream.
             _attach_cuda_execution(
                 transformer,
                 estimated_weight_bytes=est_bytes,
                 activation_headroom_bytes=6 * 1024**3,
+                offload_type=offload_type,
+                use_stream=False,
             )
         else:
             transformer.to(torch.device("cpu"))

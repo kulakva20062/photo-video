@@ -836,6 +836,256 @@ class TestModelRegistryAndValidation(unittest.TestCase):
         self.assertEqual(call_order, ["ensure:8", "from_single_file"])
         rel_mock.assert_called_once()
 
+    def test_pytorch_cuda_alloc_conf_default_set_before_torch_import(self) -> None:
+        import subprocess
+        import sys
+
+        env = {k: v for k, v in os.environ.items() if k != "PYTORCH_CUDA_ALLOC_CONF"}
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import os, photo_video, photo_video.cli; print(os.environ.get('PYTORCH_CUDA_ALLOC_CONF', ''))",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(proc.stdout.strip(), "expandable_segments:True")
+
+        # Must respect an explicit user override
+        env_custom = {**env, "PYTORCH_CUDA_ALLOC_CONF": "max_split_size_mb:256"}
+        proc_custom = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import os, photo_video; print(os.environ.get('PYTORCH_CUDA_ALLOC_CONF', ''))",
+            ],
+            env=env_custom,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(proc_custom.stdout.strip(), "max_split_size_mb:256")
+
+    def test_select_transformer_offload_type_vram_and_clip_duration(self) -> None:
+        import torch
+
+        spec_16fps = get_model_spec("wan22-i2v-a14b")
+        # 49 frames -> 13 latent frames (3.0s at 16fps)
+        lat_3s = torch.empty((1, 16, 13, 60, 104))
+        # 81 frames -> 21 latent frames (5.0s at 16fps)
+        lat_5s = torch.empty((1, 16, 21, 60, 104))
+
+        # High free VRAM (>= 14 GiB) + <= 3s -> block_level
+        self.assertEqual(
+            model_mod._select_transformer_offload_type(lat_3s, spec_16fps, free_vram_bytes=15 * 1024**3),
+            "block_level",
+        )
+        # Low free VRAM (< 14 GiB) + <= 3s -> leaf_level
+        self.assertEqual(
+            model_mod._select_transformer_offload_type(lat_3s, spec_16fps, free_vram_bytes=13 * 1024**3),
+            "leaf_level",
+        )
+        # High free VRAM (>= 14 GiB) + > 3s (5s clip) -> leaf_level
+        self.assertEqual(
+            model_mod._select_transformer_offload_type(lat_5s, spec_16fps, free_vram_bytes=15 * 1024**3),
+            "leaf_level",
+        )
+
+    def test_chunked_ffn_is_mathematically_identical_and_cleans_up(self) -> None:
+        import torch
+        from diffusers import WanTransformer3DModel
+
+        torch.manual_seed(99)
+        tr = WanTransformer3DModel(
+            patch_size=(1, 2, 2),
+            num_attention_heads=2,
+            attention_head_dim=8,
+            in_channels=12,
+            out_channels=4,
+            text_dim=16,
+            freq_dim=16,
+            ffn_dim=32,
+            num_layers=2,
+            cross_attn_norm=True,
+            qk_norm="rms_norm_across_heads",
+            eps=1e-6,
+            image_dim=None,
+            added_kv_proj_dim=None,
+            rope_max_seq_len=256,
+        ).eval()
+
+        # Sequence length 37 with chunk_size 10 -> 4 chunks (10, 10, 10, 7)
+        x = torch.randn(1, 37, 16)
+        with torch.inference_mode():
+            ref_out = tr.blocks[0].ffn(x)
+
+        wrapped_count = model_mod._enable_chunked_ffn(tr, chunk_size=10)
+        self.assertEqual(wrapped_count, 2)
+        # Idempotent if called twice
+        self.assertEqual(model_mod._enable_chunked_ffn(tr, chunk_size=10), 0)
+
+        with torch.inference_mode():
+            chunked_out = tr.blocks[0].ffn(x)
+
+        max_diff = (chunked_out - ref_out).abs().max().item()
+        self.assertLessEqual(max_diff, 1e-6)
+
+        # Teardown breaks wrapper reference cycle cleanly
+        model_mod.strip_model_hooks(tr)
+        self.assertFalse(getattr(tr.blocks[0].ffn, "_photo_video_chunked_ffn", False))
+        self.assertNotIn("forward", tr.blocks[0].ffn.__dict__)
+
+    def test_run_denoising_stage_passes_use_stream_false_and_adaptive_offload(self) -> None:
+        import diffusers
+        import torch
+
+        spec = get_model_spec("wan22-i2v-a14b")
+        tr = diffusers.WanTransformer3DModel(
+            patch_size=(1, 2, 2),
+            num_attention_heads=2,
+            attention_head_dim=8,
+            in_channels=12,
+            out_channels=4,
+            text_dim=16,
+            freq_dim=16,
+            ffn_dim=32,
+            num_layers=1,
+            cross_attn_norm=True,
+            qk_norm="rms_norm_across_heads",
+            eps=1e-6,
+            image_dim=None,
+            added_kv_proj_dim=None,
+            rope_max_seq_len=128,
+        ).eval()
+
+        lat_5s = torch.zeros((1, 4, 21, 4, 4))
+        attach_calls: list[dict[str, object]] = []
+
+        def _fake_attach(mod: object, **kwargs: object) -> bool:
+            attach_calls.append(dict(kwargs))
+            # Verify chunked FFN was already installed on the transformer
+            self.assertTrue(getattr(tr.blocks[0].ffn, "_photo_video_chunked_ffn", False))
+            return True
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gguf_file = root / "transformer" / "model.gguf"
+            gguf_file.parent.mkdir(parents=True)
+            gguf_file.write_bytes(_make_fake_gguf(1024))
+
+            with (
+                mock.patch.object(model_mod, "resolve_device", return_value="cuda"),
+                mock.patch.object(model_mod, "_get_free_vram_bytes", return_value=15 * 1024**3),
+                mock.patch.object(model_mod, "_attach_cuda_execution", side_effect=_fake_attach),
+                mock.patch.object(model_mod, "_run_denoising_loop", return_value=lat_5s),
+                mock.patch.object(
+                    diffusers.WanTransformer3DModel,
+                    "from_single_file",
+                    return_value=tr,
+                ),
+            ):
+                model_mod.run_denoising_stage_isolated(
+                    root,
+                    spec,
+                    transformer_gguf="transformer/model.gguf",
+                    subfolder="transformer",
+                    latents=lat_5s,
+                    condition=None,
+                    first_frame_mask=None,
+                    prompt_embeds=None,
+                    negative_prompt_embeds=None,
+                    image_embeds=None,
+                    scheduler=None,
+                    timesteps=[999.0],
+                    guidance_scale=3.5,
+                    device="cuda",
+                    progress=False,
+                )
+
+        self.assertEqual(len(attach_calls), 1)
+        self.assertEqual(attach_calls[0]["use_stream"], False)
+        self.assertEqual(attach_calls[0]["offload_type"], "leaf_level")
+
+    def test_cuda_leaf_offload_with_chunked_ffn_and_zero_vram_leak(self) -> None:
+        model_mod._preload_cuda_driver()
+        import torch
+
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA GPU not available")
+
+        from diffusers import UniPCMultistepScheduler, WanTransformer3DModel
+
+        model_mod.release_memory()
+        baseline_vram = torch.cuda.memory_allocated()
+
+        spec = get_model_spec("wan22-i2v-a14b")
+        tr = WanTransformer3DModel(
+            patch_size=(1, 2, 2),
+            num_attention_heads=2,
+            attention_head_dim=8,
+            in_channels=12,
+            out_channels=4,
+            text_dim=16,
+            freq_dim=16,
+            ffn_dim=32,
+            num_layers=2,
+            cross_attn_norm=True,
+            qk_norm="rms_norm_across_heads",
+            eps=1e-6,
+            image_dim=None,
+            added_kv_proj_dim=None,
+            rope_max_seq_len=128,
+        ).to(dtype=torch.bfloat16).eval()
+
+        # Enable chunked FFN (small chunk_size=4 to exercise multi-chunk path) + leaf_level use_stream=False
+        self.assertEqual(model_mod._enable_chunked_ffn(tr, chunk_size=4), 2)
+        used_offload = model_mod._attach_cuda_execution(
+            tr,
+            estimated_weight_bytes=25 * 1024**3,
+            offload_type="leaf_level",
+            use_stream=False,
+        )
+        self.assertTrue(used_offload)
+
+        sched = UniPCMultistepScheduler(
+            num_train_timesteps=1000,
+            prediction_type="flow_prediction",
+            use_flow_sigmas=True,
+            flow_shift=5.0,
+        )
+        sched.set_timesteps(2, device="cpu")
+        latents = torch.randn(1, 4, 3, 4, 4, dtype=torch.float32)
+        condition = torch.randn(1, 8, 3, 4, 4, dtype=torch.float32)
+        pos = torch.randn(1, 8, 16, dtype=torch.bfloat16)
+        neg = torch.randn(1, 8, 16, dtype=torch.bfloat16)
+
+        out = model_mod._run_denoising_loop(
+            tr,
+            spec=spec,
+            latents=latents,
+            condition=condition,
+            first_frame_mask=None,
+            prompt_embeds=pos,
+            negative_prompt_embeds=neg,
+            image_embeds=None,
+            scheduler=sched,
+            timesteps=list(sched.timesteps),
+            guidance_scale=3.5,
+            resolved_device="cuda",
+            compute_dtype=torch.bfloat16,
+            progress=False,
+        )
+        model_mod.strip_model_hooks(tr)
+        del tr
+        model_mod.release_memory()
+
+        self.assertTrue(torch.isfinite(out).all().item())
+        after_vram = torch.cuda.memory_allocated()
+        self.assertLessEqual(after_vram - baseline_vram, 16 * 1024 * 1024)
+
     def test_cuda_block_group_offload_and_zero_vram_leak(self) -> None:
         model_mod._preload_cuda_driver()
         import torch

@@ -9,9 +9,6 @@ from pathlib import Path
 from typing import Any, TextIO
 
 import numpy as np
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
 from PIL import Image
 
 from .model import (
@@ -24,6 +21,13 @@ from .model import (
     resolve_device,
     validate_model_file,
 )
+
+# Ensure libcuda.so.1 and PYTORCH_CUDA_ALLOC_CONF are configured before importing torch.
+_preload_cuda_driver()
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
 
 UPSCALER_FILENAME = "RealESRGAN_x4plus.pth"
 UPSCALER_URL = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth"
